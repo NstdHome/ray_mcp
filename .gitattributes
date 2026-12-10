@@ -1,0 +1,3 @@
+# LF everywhere, as in the game: ts/flight must be the game's files byte for byte
+* text=auto eol=lf
+*.png binary

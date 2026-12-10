@@ -1,0 +1,24 @@
+{
+  "name": "ray_mcp",
+  "version": "0.1.0",
+  "description": "Шаблон ботов и ИИ-агентов для игры «Луч» (проект Ray): клиент протокола на TypeScript и Python, примеры, MCP-сервер",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.12"
+  },
+  "scripts": {
+    "miner": "node --experimental-strip-types --experimental-websocket --disable-warning=ExperimentalWarning ts/examples/miner.ts",
+    "watch": "node --experimental-strip-types --experimental-websocket --disable-warning=ExperimentalWarning ts/examples/watch.ts",
+    "mcp": "node --experimental-strip-types --experimental-websocket --disable-warning=ExperimentalWarning ts/mcp/server.ts",
+    "test": "node tests/run.mjs",
+    "test:ws": "python -m unittest discover -s tests -p \"test_*.py\" -v",
+    "test:flight": "node --test tests/flight.test.mjs",
+    "sync:flight": "node tools/sync-flight.mjs",
+    "test:mcp": "node --test tests/mcp.test.mjs",
+    "test:agent": "node --test tests/agent.test.mjs",
+    "test:lang": "node --experimental-strip-types --experimental-websocket --disable-warning=ExperimentalWarning --test tests/lang.test.mjs",
+    "test:e2e": "node tests/e2e.mjs"
+  }
+}

@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ray-mcp"
+version = "0.1.0"
+description = "Клиент протокола игры «Луч» (проект Ray) для ботов и ИИ-агентов: asyncio, свой WebSocket, без зависимостей"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+ai = ["anthropic>=2"]   # только для python/examples/llm_agent.py
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "License :: OSI Approved :: MIT License",
+  "Framework :: AsyncIO",
+  "Topic :: Games/Entertainment",
+]
+
+[tool.setuptools]
+package-dir = { "" = "python" }
+packages = ["ray_mcp"]
