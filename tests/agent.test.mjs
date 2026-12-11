@@ -1,6 +1,8 @@
 // Проверка ИИ-агента (python/examples/llm_agent.py) без настоящего Anthropic API: поддельный сервер /v1/messages
 // отвечает заранее написанными ходами, агент исполняет инструменты в игре в памяти.
-//   node --test tests/agent.test.mjs          (нужна копия игры: RAY_GAME или ../ray/eva/game)
+//   npm test -- agent          (нужна копия игры: RAY_GAME или ../ray/eva/game)
+// @category server
+import './guard.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';

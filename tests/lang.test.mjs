@@ -1,6 +1,9 @@
 // Язык сообщений: словари lang/*.json (одинаковые ключи и параметры, совпадают со словарями игры), клиенты TypeScript и
 // Python просят язык в адресе (?lang=) и получают ошибки и уведомления с ключом, параметрами и словами на этом языке.
-//   node --experimental-strip-types --experimental-websocket --test tests/lang.test.mjs
+//   npm test -- lang
+// @uses ../lang ../python/ray_mcp ../ts/src — словари и клиенты, что проверка запускает
+// @category server
+import './guard.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

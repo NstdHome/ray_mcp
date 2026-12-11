@@ -1,8 +1,13 @@
 """Проверка клиента WebSocket (python/ray_mcp/ws.py) против маленького сервера на asyncio — без сети и без игры.
 
-    python -m unittest discover -s tests -p "test_*.py" -v
+    npm test -- ws          (только через tests/run.mjs: он пишет прогон в статистику)
 """
 from __future__ import annotations
+
+# @category fast
+import os as _os
+if _os.environ.get('DEVSTAT_RUN') != 'tests':   # tests/run.mjs ставит; мимо него проверка не идёт
+    raise RuntimeError('проверки запускаются только через npm test [-- ws] (tests/run.mjs) — каждый прогон пишется в статистику')
 
 import asyncio
 import base64

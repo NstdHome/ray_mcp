@@ -3,6 +3,7 @@
 // Проверкам нужна копия игры (её нет в этом репозитории): папка eva/game. Где она — говорит RAY_GAME, иначе ищем
 // игру вокруг этого репозитория (он — подмодуль игры: ray/ray_mcp) или ../ray/eva/game рядом с ним.
 // Сервер игры в памяти: tools/mem-server.mjs (startMemServer).
+// @uses ../../eva/game/tools/mem-server.mjs — игра в памяти (так отбор изменившихся проверок видит, что проверки идут по игре)
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';

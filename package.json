@@ -13,12 +13,14 @@
     "watch": "node --experimental-strip-types --experimental-websocket --disable-warning=ExperimentalWarning ts/examples/watch.ts",
     "mcp": "node --experimental-strip-types --experimental-websocket --disable-warning=ExperimentalWarning ts/mcp/server.ts",
     "test": "node tests/run.mjs",
-    "test:ws": "python -m unittest discover -s tests -p \"test_*.py\" -v",
-    "test:flight": "node --test tests/flight.test.mjs",
+    "test:changed": "node tests/run.mjs --changed",
+    "test:fast": "node tests/run.mjs --category=fast",
+    "test:ws": "node tests/run.mjs ws",
+    "test:flight": "node tests/run.mjs flight",
     "sync:flight": "node tools/sync-flight.mjs",
-    "test:mcp": "node --test tests/mcp.test.mjs",
-    "test:agent": "node --test tests/agent.test.mjs",
-    "test:lang": "node --experimental-strip-types --experimental-websocket --disable-warning=ExperimentalWarning --test tests/lang.test.mjs",
-    "test:e2e": "node tests/e2e.mjs"
+    "test:mcp": "node tests/run.mjs mcp",
+    "test:agent": "node tests/run.mjs agent",
+    "test:lang": "node tests/run.mjs lang",
+    "test:e2e": "node tests/run.mjs e2e"
   }
 }

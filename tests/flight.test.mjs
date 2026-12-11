@@ -3,7 +3,9 @@
 // полёт в точку, разгон, варпы, новые приказы посреди тика — и летит по ней своим Mirror; Python летит по тем же тикам,
 // пришедшим через JSON, как с сервера. Сравниваются контрольные суммы после каждого тика, места и скорости до бита
 // и e^x на 40 000 аргументах.
-//   node --test tests/flight.test.mjs
+//   npm test -- flight
+// @category fast
+import './guard.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

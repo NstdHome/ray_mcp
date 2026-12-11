@@ -1,5 +1,7 @@
 // Проверка MCP-сервера (ts/mcp/server.ts): JSON-RPC по stdio против игры в памяти.
-//   node --test tests/mcp.test.mjs          (нужна копия игры: RAY_GAME или ../ray/eva/game)
+//   npm test -- mcp          (нужна копия игры: RAY_GAME или ../ray/eva/game)
+// @category server
+import './guard.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
