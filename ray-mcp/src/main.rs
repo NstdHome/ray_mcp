@@ -1,0 +1,106 @@
+// The MCP server: a pilot's ship in «Луч» as a set of tools for an AI (Claude Code, Claude Desktop, any MCP client), on
+// the official Rust SDK (rmcp). The transport is stdio: JSON-RPC, a message a line; stdout is the protocol's only, the log
+// goes to stderr.
+//
+//   RAY_URL=wss://<сайт игры>/ws RAY_KEY=ray_… RAY_PILOT=Имя ray-mcp
+//   (RAY_LANG=en — the game's own words in English; the tools' are Russian)
+//
+// It connects to the game at the first tool's call, and anew when the connection is gone.
+use ray_client::{Client, Options};
+use ray_mcp::tools::{tools, ShipTools, INSTRUCTIONS};
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation, InitializeResult, ListToolsResult, PaginatedRequestParams, ServerCapabilities, Tool,
+};
+use rmcp::service::RequestContext;
+use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
+use std::sync::Arc;
+use tokio::sync::Mutex;
+
+fn env(k: &str) -> Option<String> { std::env::var(k).ok().filter(|v| !v.is_empty()) }
+fn log(m: &str) { eprintln!("[ray-mcp] {m}"); }
+
+#[derive(Clone)]
+struct Ship {
+    url: String,
+    key: Option<String>,
+    pilot: Option<String>,
+    lang: Option<String>,
+    // the connection and its tools; a tool's call holds it (a wait of minutes holds the next call too: one ship)
+    tools: Arc<Mutex<Option<ShipTools>>>,
+}
+
+impl Ship {
+    // the connection: there — given, not — opened, signed in by the key, into the pilot
+    async fn ready(&self, slot: &mut Option<ShipTools>) -> Result<(), String> {
+        if slot.as_ref().is_some_and(|t| !t.client.closed()) { return Ok(()); }
+        let Some(key) = &self.key else { return Err("Нет ключа API: задайте RAY_KEY в настройках MCP-сервера (ключ делается в игре: Профиль → Ключи API)".into()) };
+        log(&format!("Соединяюсь с {}", self.url));
+        let c = Client::connect_with(&self.url, Options { lang: self.lang.clone(), ..Options::default() }).await.map_err(|e| e.to_string())?;
+        let signed = async {
+            c.login_key(key, None).await?;
+            c.enter(self.pilot.as_deref()).await
+        };
+        match signed.await {
+            Ok(p) => log(&format!("Вошёл пилотом «{}»", p.get("name").and_then(ray_proto::Val::as_str).unwrap_or("?"))),
+            Err(e) => {
+                c.close();
+                return Err(format!("{} [{}]", e.message, e.code));
+            }
+        }
+        *slot = Some(ShipTools::new(c));
+        Ok(())
+    }
+}
+
+fn text(t: impl Into<String>, error: bool) -> CallToolResponse {
+    let content = vec![ContentBlock::text(t.into())];
+    (if error { CallToolResult::error(content) } else { CallToolResult::success(content) }).into()
+}
+
+impl ServerHandler for Ship {
+    fn get_info(&self) -> InitializeResult {
+        let mut server = Implementation::new("ray_mcp", env!("CARGO_PKG_VERSION"));
+        server.title = Some("Луч: корабль пилота".into());
+        InitializeResult::new(ServerCapabilities::builder().enable_tools().build()).with_server_info(server).with_instructions(INSTRUCTIONS)
+    }
+
+    async fn list_tools(&self, _: Option<PaginatedRequestParams>, _: RequestContext<RoleServer>) -> Result<ListToolsResult, ErrorData> {
+        let list = tools().into_iter().map(|(name, description, schema)| {
+            let schema = match schema { serde_json::Value::Object(o) => o, _ => Default::default() };
+            Tool::new(name, description, Arc::new(schema))
+        });
+        Ok(ListToolsResult::with_all_items(list.collect()))
+    }
+
+    async fn call_tool(&self, req: CallToolRequestParams, _: RequestContext<RoleServer>) -> Result<CallToolResponse, ErrorData> {
+        let name = req.name.to_string();
+        if !tools().iter().any(|t| t.0 == name) { return Err(ErrorData::invalid_params(format!("Нет такого инструмента: {name}"), None)); }
+        let args = serde_json::Value::Object(req.arguments.unwrap_or_default());
+        let mut slot = self.tools.lock().await;
+        if let Err(e) = self.ready(&mut slot).await {
+            log(&format!("{name}: {e}"));
+            return Ok(text(format!("Ошибка: {e}"), true));
+        }
+        match slot.as_mut().unwrap().run(&name, &args).await {
+            Ok(t) => Ok(text(t, false)),
+            Err(e) => {
+                log(&format!("{name}: {e}"));
+                Ok(text(format!("Ошибка [{}]: {}", e.code, e.message), true))
+            }
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    let url = env("RAY_URL").unwrap_or_else(|| "ws://127.0.0.1:8771/ws".into());
+    let ship = Ship { url: url.clone(), key: env("RAY_KEY"), pilot: env("RAY_PILOT"), lang: env("RAY_LANG"), tools: Arc::default() };
+    log(&format!("Готов: {url}, пилот {}", ship.pilot.as_deref().unwrap_or("(первый в аккаунте)")));
+    let tools = ship.tools.clone();
+    match ship.serve(rmcp::transport::stdio()).await {
+        Ok(s) => { let _ = s.waiting().await; }
+        Err(e) => log(&format!("сбой: {e}")),
+    }
+    if let Some(t) = tools.lock().await.as_ref() { t.client.close(); }
+    log("stdin закрыт — выхожу");
+}

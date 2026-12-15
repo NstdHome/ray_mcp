@@ -1,0 +1,16 @@
+{
+  "name": "ray-proto",
+  "version": "0.1.0",
+  "description": "The game «Луч»'s protocol for bots in JavaScript: packets, the protocol's version, the pilot's mirror of space flown as the server flies it (ray-proto built to wasm)",
+  "main": "pkg-node/ray_proto_wasm.js",
+  "types": "pkg-node/ray_proto_wasm.d.ts",
+  "files": [
+    "pkg-node/"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/NstdHome/ray_mcp.git",
+    "directory": "ray-proto-wasm"
+  }
+}

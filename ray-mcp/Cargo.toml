@@ -1,0 +1,16 @@
+[package]
+name = "ray-mcp"
+version = "0.1.0"
+edition = "2021"
+description = "«Луч» for AI agents: a pilot's ship as MCP tools (stdio), on the official Rust MCP SDK"
+license = "MIT"
+repository = "https://github.com/NstdHome/ray_mcp"
+publish = false
+# @category fast
+
+[dependencies]
+ray-proto = { path = "../ray-proto" }
+ray-client = { path = "../ray-client" }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "io-std", "io-util", "process"] }
+rmcp = { version = "3", default-features = false, features = ["server", "transport-io"] }

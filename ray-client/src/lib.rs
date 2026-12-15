@@ -1,0 +1,695 @@
+// A client of the game «Луч» for bots: a WebSocket of binary frames (ray-proto protocol.rs), the network objects the
+// server puts on the connection (their states kept, 'changed' merged), calls with their answers, events and the game's
+// notices, and what the pilot knows of space — flown here as the server flies it, to the bit (ray-proto mirror.rs).
+// Everything of the game's content a bot needs (ships, modules, ores, races, the rules of flight) comes from the server
+// in HELLO; the game's messages come in words already (in the language asked: ?lang=en); nothing of the game is built in.
+//
+//   let c = Client::connect("ws://127.0.0.1:8771/ws").await?;      // the protocol's version goes along (?v=3)
+//   c.login_key("ray_…", None).await?;                             // a bot: an API key (Профиль → Ключи API)
+//   c.enter(Some("Стриж-137")).await?;                             // a pilot by name or id; None — the first one free
+//   c.call("Station", "undock", val!({})).await?;
+//   c.until(|s| s.in_space(), secs(15.0)).await?;                  // what the connection knows: c.state()
+//
+// The bots' side of the game (ray-mcp, ray-miner) is built on it, and it on ray-proto alone; the server's tests drive it
+// too. Its own tests run against a stand-in server (mock.rs) — no game code needed.
+use bytes::Bytes;
+use futures_util::{SinkExt, StreamExt};
+use ray_proto::mirror::Mirror;
+use ray_proto::motion::{dist, Id, Mode, Rules, Target, V3};
+use ray_proto::protocol::{refusal_of, with_param, ClassSchema, Pkt, CALLS_PER_SECOND, CLOSE_VERSION, PROTOCOL_VERSION, VERSION_PARAM};
+use ray_proto::val::Val;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, oneshot, Notify};
+use tokio_tungstenite::tungstenite::Message;
+
+pub use ray_proto::{self, protocol, val};
+
+pub mod mock;
+
+/// The client's own error codes (the server's are ray-proto protocol.rs err).
+pub mod code {
+    pub const DISCONNECTED: &str = "disconnected";
+    pub const TIMEOUT: &str = "timeout";
+    pub const OFFLINE: &str = "offline";
+    pub const VERSION: &str = "version";
+    pub const NO_OBJECT: &str = "no_object";
+    pub const NO_METHOD: &str = "no_method";
+    pub const NO_PILOT: &str = "no_pilot";
+    pub const BAD_REQUEST: &str = "bad_request";
+}
+
+pub const PING_EVERY: Duration = Duration::from_secs(10);
+pub const DEAD_AFTER: Duration = Duration::from_secs(25);
+const EVENTS_KEPT: usize = 10_000;
+const NOTICES_KEPT: usize = 50;
+
+/// A network object as the client has it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Obj {
+    pub id: u32,
+    pub cls: String,
+    pub class: u32,
+    pub state: Val,
+}
+impl Obj {
+    pub fn get(&self, k: &str) -> Option<&Val> { self.state.get(k) }
+    pub fn str(&self, k: &str) -> &str { self.state.get(k).and_then(Val::as_str).unwrap_or("") }
+    pub fn num(&self, k: &str) -> f64 { self.state.get(k).and_then(Val::as_f64).unwrap_or(0.0) }
+    pub fn int(&self, k: &str) -> Option<i64> { self.state.get(k).and_then(Val::as_int) }
+    pub fn flag(&self, k: &str) -> bool { self.state.get(k).is_some_and(Val::truthy) }
+}
+
+/// An event the server sent: the object's class, the event's name, its data.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Event {
+    pub id: u32,
+    pub cls: String,
+    pub name: String,
+    pub data: Val,
+}
+
+/// A notice of the game to the pilot (the event Pilot 'notice'): key and args for the code, text for a person.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Notice {
+    pub seq: u64,
+    pub key: String,
+    pub args: Val,
+    pub text: String,
+}
+
+/// A call refused — by the server (its code, its message's key and args, the words in the connection's language) or by
+/// the client itself (code::*).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CallError {
+    pub code: String,
+    pub key: String,
+    pub message: String,
+    pub value: Val,
+}
+impl std::fmt::Display for CallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, "{} ({})", self.message, self.code) }
+}
+impl std::error::Error for CallError {}
+impl CallError {
+    pub fn of(v: Val) -> CallError {
+        let s = |k: &str| v.get(k).and_then(Val::as_str).unwrap_or("").to_string();
+        CallError { code: s("code"), key: s("key"), message: s("message"), value: v }
+    }
+    /// the client's own: its code, a key of the game's dictionaries where there is one, words for a person
+    pub fn own(code: &str, key: &str, message: impl Into<String>) -> CallError {
+        let message = message.into();
+        CallError { code: code.into(), key: key.into(), message: message.clone(), value: val!({ "code": code, "key": key, "message": message }) }
+    }
+    pub fn is(&self, code: &str) -> bool { self.code == code }
+}
+fn disconnected() -> CallError { CallError::own(code::DISCONNECTED, "net.disconnected", "Связь с сервером потеряна") }
+
+/// A celestial of the pilot's system (Pilot.state.system.celestials): its number, its key («yarilo.st1»), kind and name.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Celestial {
+    pub id: Id,
+    pub key: String,
+    pub kind: String,
+    pub name: String,
+    pub pos: V3,
+    pub radius: f64,
+}
+
+/// Something in space the pilot knows: a ship, an asteroid (the mirror) or a celestial.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Thing {
+    pub id: Id,
+    /// a celestial's key; a ship's or an asteroid's number as text
+    pub key: String,
+    /// asteroid, ship, star, planet, station, belt
+    pub kind: String,
+    pub name: String,
+    pub pos: V3,
+    pub radius: f64,
+    /// an asteroid's ore left
+    pub qty: i64,
+    /// a ship's hull
+    pub hull: String,
+}
+
+/// the distance between surfaces (what the game's ranges are measured by)
+pub fn surface(a: V3, ar: f64, b: V3, br: f64) -> f64 { (dist(a, b) - ar - br).max(0.0) }
+
+/// What the connection knows.
+pub struct State {
+    pub schema: Vec<ClassSchema>,
+    pub info: Val,
+    pub objects: BTreeMap<u32, Obj>,
+    pub removed: Vec<u32>,
+    /// the server's events, the latest EVENTS_KEPT (take_events takes them)
+    pub events: Vec<Event>,
+    /// the game's notices to the pilot, the latest NOTICES_KEPT
+    pub notices: VecDeque<Notice>,
+    pub notice_seq: u64,
+    pub mirror: Mirror,
+    /// the system the mirror has the celestials of
+    pub system: Option<String>,
+    /// ticks whose flight was found to differ from the server's (mirror.lost); the client asks for the view anew itself
+    pub lost: u64,
+    /// the server's checks of the flight (view.sum) that matched
+    pub sums: u64,
+    pub ticks: u64,
+    /// the bytes of the ticks' frames, and of all frames
+    pub tick_bytes: u64,
+    /// the ships told anew whole (keyframes) so far
+    pub keys: u64,
+    pub bytes: u64,
+    /// the server let the connection go: why (Lobby 'kicked': {key, args, text})
+    pub kicked: Option<Val>,
+    pub closed: Option<(u16, String)>,
+    pub pongs: Vec<f64>,
+    pong_at: Instant,
+    resync_at: Option<Instant>,
+    auto_resync: bool,
+    next_call: u32,
+    pending: HashMap<u32, oneshot::Sender<Result<Val, CallError>>>,
+    out: mpsc::UnboundedSender<Wire>,
+}
+
+impl State {
+    pub fn find(&self, cls: &str) -> Option<&Obj> { self.objects.values().find(|o| o.cls == cls) }
+    pub fn all(&self, cls: &str) -> Vec<&Obj> { self.objects.values().filter(|o| o.cls == cls).collect() }
+    pub fn obj(&self, id: Option<i64>) -> Option<&Obj> { id.and_then(|i| u32::try_from(i).ok()).and_then(|i| self.objects.get(&i)) }
+    pub fn lobby(&self) -> Option<&Obj> { self.find("Lobby") }
+    pub fn account(&self) -> Option<&Obj> { self.find("Account") }
+    pub fn pilot(&self) -> Option<&Obj> { self.find("Pilot") }
+    /// the ship the pilot sits in (after boarding another the Ship object is new)
+    pub fn ship(&self) -> Option<&Obj> { self.obj(self.pilot().and_then(|p| p.int("ship"))).or_else(|| self.all("Ship").last().copied()) }
+    pub fn cargo(&self) -> Option<&Obj> { self.obj(self.ship().and_then(|s| s.int("cargo"))) }
+    pub fn modules(&self) -> Vec<&Obj> {
+        let ids = self.ship().and_then(|s| s.get("modules")).and_then(Val::as_list).unwrap_or(&[]);
+        ids.iter().filter_map(|i| self.obj(i.as_int())).collect()
+    }
+    pub fn station(&self) -> Option<&Obj> { self.obj(self.pilot().and_then(|p| p.int("station"))) }
+    pub fn hangar(&self) -> Option<&Obj> { self.obj(self.station().and_then(|s| s.int("hangar"))) }
+    /// the pilot's own ship in space (its entity id)
+    pub fn me(&self) -> Option<Id> { self.ship().and_then(|s| s.int("entity")).and_then(|i| Id::try_from(i).ok()) }
+    pub fn docked(&self) -> bool { self.pilot().is_some_and(|p| !p.flag("inSpace")) && self.station().is_some() }
+    /// in space, and the ship already in what the pilot knows
+    pub fn in_space(&self) -> bool { self.pilot().is_some_and(|p| p.flag("inSpace")) && self.me().is_some_and(|m| self.mirror.ship(m).is_some()) }
+    pub fn warping(&self) -> bool { self.me().and_then(|m| self.mirror.ship(m)).is_some_and(|s| s.craft.nav.mode == Mode::Warp) }
+
+    /// the game's content from HELLO: a table (type, race, system, station, belt, setting) by its name
+    pub fn content(&self, table: &str) -> &[Val] { self.info.get("content").and_then(|c| c.get(table)).and_then(Val::as_list).unwrap_or(&[]) }
+    /// an item's type from the content: volume, a drill's yield and range, a hull's cargo…
+    pub fn type_of(&self, id: &str) -> Option<&Val> { self.content("type").iter().find(|t| t.get("id").and_then(Val::as_str) == Some(id)) }
+    pub fn type_name(&self, id: &str) -> String {
+        let t = self.type_of(id);
+        t.and_then(|t| t.get("short").or(t.get("name"))).and_then(Val::as_str).unwrap_or(id).to_string()
+    }
+    /// a setting of the content (rules, start, starter…)
+    pub fn setting(&self, id: &str) -> Option<&Val> { self.content("setting").iter().find(|s| s.get("id").and_then(Val::as_str) == Some(id)) }
+
+    /// the celestials of the pilot's system
+    pub fn celestials(&self) -> Vec<Celestial> {
+        let sys = self.pilot().and_then(|p| p.get("system"));
+        let list = sys.and_then(|s| s.get("celestials")).and_then(Val::as_list).unwrap_or(&[]);
+        list.iter().filter_map(celestial_of).collect()
+    }
+    /// a celestial by its key or its number
+    pub fn celestial(&self, which: &str) -> Option<Celestial> {
+        let n: Option<Id> = which.parse().ok();
+        self.celestials().into_iter().find(|c| c.key == which || Some(c.id) == n)
+    }
+    /// the pilot's home: the station of its race, else the starting one, else the first station
+    pub fn home_station(&self) -> Option<Celestial> {
+        let race = self.pilot().map(|p| p.str("race").to_string()).unwrap_or_default();
+        let home = self.content("race").iter().find(|r| r.get("id").and_then(Val::as_str) == Some(race.as_str())).and_then(|r| r.get("home")).and_then(Val::as_str);
+        let home = home.or_else(|| self.setting("start").and_then(|s| s.get("station")).and_then(Val::as_str)).map(str::to_string);
+        home.and_then(|h| self.celestial(&h)).or_else(|| self.celestials().into_iter().find(|c| c.kind == "station"))
+    }
+
+    /// what the pilot knows near it: ships and asteroids within the grid (not the far ones), and the celestials
+    pub fn things(&self) -> Vec<Thing> {
+        let m = &self.mirror;
+        let mut out: Vec<Thing> = m.ships.iter().filter(|s| !s.far).map(|s| Thing {
+            id: s.craft.id, key: s.craft.id.to_string(), kind: "ship".into(), name: s.name.clone(), pos: s.craft.pos, radius: s.craft.radius, qty: 0, hull: s.hull.clone(),
+        }).collect();
+        out.extend(m.rocks.values().filter(|r| !r.far).map(|r| Thing {
+            id: r.id, key: r.id.to_string(), kind: "asteroid".into(), name: r.name.clone(), pos: r.pos, radius: r.radius, qty: r.qty, hull: String::new(),
+        }));
+        out.extend(self.celestials().into_iter().map(|c| Thing { id: c.id, key: c.key, kind: c.kind, name: c.name, pos: c.pos, radius: c.radius, qty: 0, hull: String::new() }));
+        out
+    }
+    /// a thing by its key: a celestial's («yarilo.b1») or a ship's or an asteroid's number
+    pub fn thing(&self, key: &str) -> Option<Thing> { self.things().into_iter().find(|t| t.key == key) }
+    /// the asteroids near, the nearest first
+    pub fn asteroids(&self) -> Vec<Thing> {
+        let mut a: Vec<Thing> = self.things().into_iter().filter(|t| t.kind == "asteroid").collect();
+        a.sort_by(|x, y| self.distance_to(x).total_cmp(&self.distance_to(y)));
+        a
+    }
+    /// where distances are measured from: the own ship, and docked — the station
+    pub fn origin(&self) -> Option<(V3, f64)> {
+        if let Some(s) = self.me().and_then(|m| self.mirror.ship(m)) { return Some((s.craft.pos, s.craft.radius)); }
+        let st = self.station()?.int("id")?;
+        self.celestials().into_iter().find(|c| c.id as i64 == st).map(|c| (c.pos, c.radius))
+    }
+    /// from the own ship (docked — the station) to a thing's surface, m (infinite — nothing to measure from)
+    pub fn distance_to(&self, t: &Thing) -> f64 { self.origin().map(|(p, r)| surface(p, r, t.pos, t.radius)).unwrap_or(f64::INFINITY) }
+
+    /// the cargo's items: (stack id, type, qty)
+    pub fn items(inv: Option<&Obj>) -> Vec<(String, String, i64)> {
+        let list = inv.and_then(|i| i.get("items")).and_then(Val::as_list).unwrap_or(&[]);
+        list.iter().map(|it| (it.get("id").map(json_text).unwrap_or_default(), it.get("type").and_then(Val::as_str).unwrap_or("").to_string(), it.get("qty").and_then(Val::as_int).unwrap_or(0))).collect()
+    }
+    /// the volume in an inventory, m³
+    pub fn volume_of(&self, inv: Option<&Obj>) -> f64 {
+        State::items(inv).iter().map(|(_, ty, q)| self.type_of(ty).and_then(|t| t.get("volume")).and_then(Val::as_f64).unwrap_or(0.0) * *q as f64).sum()
+    }
+    pub fn cargo_capacity(&self) -> f64 {
+        let c = self.cargo().map(|c| c.num("capacity")).unwrap_or(0.0);
+        if c > 0.0 { c } else { self.ship().and_then(|s| s.get("stats")).and_then(|s| s.get("cargo")).and_then(Val::as_f64).unwrap_or(0.0) }
+    }
+    /// how full the cargo is, 0…1
+    pub fn cargo_fill(&self) -> f64 {
+        let cap = self.cargo_capacity();
+        if cap > 0.0 { self.volume_of(self.cargo()) / cap } else { 0.0 }
+    }
+    /// the drills: modules whose type has a yield
+    pub fn drills(&self) -> Vec<&Obj> { self.modules().into_iter().filter(|m| self.type_of(m.str("type")).and_then(|t| t.get("yield")).is_some_and(Val::truthy)).collect() }
+    /// the ship's targets: (id, locked)
+    pub fn targets(&self) -> Vec<(Id, bool)> {
+        let list = self.ship().and_then(|s| s.get("targets")).and_then(Val::as_list).unwrap_or(&[]);
+        list.iter().filter_map(|t| Some((Id::try_from(t.get("id")?.as_int()?).ok()?, t.get("locked").is_some_and(Val::truthy)))).collect()
+    }
+    pub fn is_locked(&self, id: Id) -> bool { self.targets().iter().any(|&(t, l)| t == id && l) }
+    /// the account's pilots (up to 20: 3 free, the rest with a subscription; the ones waiting are locked)
+    pub fn pilots(&self) -> Vec<Val> { self.account().and_then(|a| a.get("pilots")).and_then(Val::as_list).map(<[Val]>::to_vec).unwrap_or_default() }
+
+    fn receive(&mut self, b: &[u8]) {
+        self.bytes += b.len() as u64;
+        let Ok(p) = Pkt::decode(b) else { return };
+        match p {
+            Pkt::Hello { schema, info } => {
+                self.schema = schema;
+                self.info = info;
+                // the rules of flight from the content, as the server has them
+                let rules = self.setting("rules").cloned().unwrap_or(Val::Null);
+                self.mirror = Mirror::new(Rules::from_setting(|k| rules.get(k).and_then(Val::as_f64)));
+                self.system = None;
+            }
+            Pkt::Add { id, class, state } => {
+                let cls = self.schema.get(class as usize).map(|s| s.name.clone()).unwrap_or_default();
+                self.objects.insert(id, Obj { id, cls, class, state });
+            }
+            Pkt::Remove { id } => {
+                self.objects.remove(&id);
+                self.removed.push(id);
+            }
+            Pkt::Event { id, event, data } => {
+                let Some(o) = self.objects.get_mut(&id) else { return };
+                let name = self.schema.get(o.class as usize).and_then(|s| s.events.get(event as usize)).cloned().unwrap_or_default();
+                if name == "changed" {
+                    if let (Val::Map(st), Val::Map(patch)) = (&mut o.state, &data) {
+                        for (k, v) in patch {
+                            match st.iter_mut().find(|(x, _)| x == k) {
+                                Some(e) => e.1 = v.clone(),
+                                None => st.push((k.clone(), v.clone())),
+                            }
+                        }
+                    }
+                    // docked: nothing in view any more (the next view starts with reset)
+                    if o.cls == "Ship" && data.get("entity").is_some_and(Val::is_null) { self.mirror.clear(); }
+                }
+                let cls = o.cls.clone();
+                if cls == "Pilot" && name == "notice" {
+                    self.notice_seq += 1;
+                    let s = |k: &str| data.get(k).and_then(Val::as_str).unwrap_or("").to_string();
+                    self.notices.push_back(Notice { seq: self.notice_seq, key: s("key"), args: data.get("args").cloned().unwrap_or(Val::map()), text: s("text") });
+                    if self.notices.len() > NOTICES_KEPT { self.notices.pop_front(); }
+                }
+                if cls == "Lobby" && name == "kicked" { self.kicked = Some(data.clone()); }
+                self.events.push(Event { id, cls, name, data });
+                if self.events.len() > EVENTS_KEPT { self.events.drain(..self.events.len() - EVENTS_KEPT); }
+            }
+            Pkt::Result { call, ok, value } => {
+                if let Some(tx) = self.pending.remove(&call) { let _ = tx.send(if ok { Ok(value) } else { Err(CallError::of(value)) }); }
+            }
+            Pkt::Tick { tick, view } => {
+                self.ticks += 1;
+                self.tick_bytes += b.len() as u64;
+                self.keys += view.key.len() as u64;
+                let sid = self.pilot().and_then(|p| p.get("system")).and_then(|s| s.get("id")).and_then(Val::as_str).map(str::to_string);
+                if sid.is_some() && sid != self.system {
+                    let list: Vec<(Id, Target)> = self.celestials().into_iter().map(|c| (c.id, Target { pos: c.pos, radius: c.radius })).collect();
+                    self.mirror.set_celestials(list);
+                    self.system = sid;
+                }
+                self.mirror.me = self.me();
+                self.mirror.apply(tick, &view);
+                if self.mirror.lost {
+                    self.lost += 1;
+                    self.resync();
+                } else if view.sum.is_some() {
+                    self.sums += 1;
+                }
+            }
+            Pkt::Ping { n } => self.send(&Pkt::Pong { n }),
+            Pkt::Pong { n } => {
+                self.pong_at = Instant::now();
+                self.pongs.push(n);
+                if self.pongs.len() > 100 { self.pongs.remove(0); }
+            }
+            Pkt::Call { .. } => {}
+        }
+    }
+
+    // the flight went another way than the server's: the whole view anew (Ship.resync; the server allows it once in 2 s)
+    fn resync(&mut self) {
+        if !self.auto_resync || self.resync_at.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) { return; }
+        let Some(ship) = self.ship().filter(|s| s.int("entity").is_some()) else { return };
+        let Some(method) = self.schema.get(ship.class as usize).and_then(|c| c.rpc.iter().position(|m| m == "resync")) else { return };
+        let (id, method) = (ship.id, method as u32);
+        self.resync_at = Some(Instant::now());
+        let call = self.call_id();
+        self.send(&Pkt::Call { call, id, method, args: Val::map() });
+    }
+    fn call_id(&mut self) -> u32 {
+        self.next_call += 1;
+        self.next_call
+    }
+    fn send(&self, p: &Pkt) { let _ = self.out.send(Wire::Frame(Bytes::from(p.encode()))); }
+}
+
+fn celestial_of(c: &Val) -> Option<Celestial> {
+    let p = c.get("pos")?.as_list()?;
+    Some(Celestial {
+        id: Id::try_from(c.get("id")?.as_int()?).ok()?,
+        key: c.get("key").and_then(Val::as_str).unwrap_or("").to_string(),
+        kind: c.get("kind").and_then(Val::as_str).unwrap_or("").to_string(),
+        name: c.get("name").and_then(Val::as_str).unwrap_or("").to_string(),
+        pos: [p.first()?.as_f64()?, p.get(1)?.as_f64()?, p.get(2)?.as_f64()?],
+        radius: c.get("radius").and_then(Val::as_f64).unwrap_or(0.0),
+    })
+}
+// a value as the text a person or a call takes (a string as it is)
+fn json_text(v: &Val) -> String { v.as_str().map(str::to_string).unwrap_or_else(|| serde_json::Value::from(v).to_string()) }
+
+enum Wire {
+    Frame(Bytes),
+    Close,
+}
+
+/// How to connect.
+#[derive(Clone, Debug)]
+pub struct Options {
+    /// the address the connection says it comes from (X-Forwarded-For, as the portal passes it on; the server's tests)
+    pub from: Option<String>,
+    /// the language of the server's words: ru, en (?lang=)
+    pub lang: Option<String>,
+    /// calls a second the client allows itself (the server refuses what is over 30)
+    pub calls_per_second: u32,
+    pub call_timeout: Duration,
+    pub connect_timeout: Duration,
+    /// the flight found to differ — the view asked anew by itself (Ship.resync)
+    pub resync: bool,
+}
+impl Default for Options {
+    fn default() -> Options {
+        Options { from: None, lang: None, calls_per_second: CALLS_PER_SECOND - 5, call_timeout: secs(20.0), connect_timeout: secs(10.0), resync: true }
+    }
+}
+
+/// A connection to the game.
+#[derive(Clone)]
+pub struct Client {
+    state: Arc<Mutex<State>>,
+    out: mpsc::UnboundedSender<Wire>,
+    changed: Arc<Notify>,
+    sent: Arc<tokio::sync::Mutex<VecDeque<Instant>>>,
+    opts: Options,
+}
+
+pub fn secs(s: f64) -> Duration { Duration::from_secs_f64(s) }
+
+impl Client {
+    /// a connection; back when the server's HELLO is here
+    pub async fn connect(url: &str) -> Result<Client, CallError> { Client::connect_with(url, Options::default()).await }
+    /// a connection that says it comes from an address (X-Forwarded-For, as the portal passes it on)
+    pub async fn connect_from(url: &str, from: Option<&str>) -> Result<Client, CallError> {
+        Client::connect_with(url, Options { from: from.map(str::to_string), ..Options::default() }).await
+    }
+    pub async fn connect_with(url: &str, opts: Options) -> Result<Client, CallError> {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let mut url = with_param(url, VERSION_PARAM, &PROTOCOL_VERSION.to_string());
+        if let Some(l) = &opts.lang { url = with_param(&url, "lang", l); }
+        let offline = |why: String| CallError::own(code::OFFLINE, "net.offline", format!("Нет связи с сервером {url}: {why}"));
+        let mut req = url.as_str().into_client_request().map_err(|e| offline(e.to_string()))?;
+        if let Some(ip) = &opts.from { req.headers_mut().insert("x-forwarded-for", ip.parse().map_err(|_| offline("bad address".into()))?); }
+        let (ws, _) = tokio::time::timeout(opts.connect_timeout, tokio_tungstenite::connect_async(req)).await.map_err(|_| offline("no answer".into()))?.map_err(|e| offline(e.to_string()))?;
+        let (mut sink, mut stream) = ws.split();
+        let (out, mut rx) = mpsc::unbounded_channel::<Wire>();
+        let state = Arc::new(Mutex::new(State {
+            schema: vec![],
+            info: Val::Null,
+            objects: BTreeMap::new(),
+            removed: vec![],
+            events: vec![],
+            notices: VecDeque::new(),
+            notice_seq: 0,
+            mirror: Mirror::new(Rules::from_setting(|_| None)),
+            system: None,
+            lost: 0,
+            sums: 0,
+            ticks: 0,
+            tick_bytes: 0,
+            keys: 0,
+            bytes: 0,
+            kicked: None,
+            closed: None,
+            pongs: vec![],
+            pong_at: Instant::now(),
+            resync_at: None,
+            auto_resync: opts.resync,
+            next_call: 0,
+            pending: HashMap::new(),
+            out: out.clone(),
+        }));
+        let changed = Arc::new(Notify::new());
+        tokio::spawn(async move {
+            while let Some(w) = rx.recv().await {
+                let r = match w {
+                    Wire::Frame(b) => sink.send(Message::Binary(b)).await,
+                    Wire::Close => {
+                        let _ = sink.close().await;
+                        break;
+                    }
+                };
+                if r.is_err() { break; }
+            }
+        });
+        let (st, ch) = (state.clone(), changed.clone());
+        tokio::spawn(async move {
+            while let Some(m) = stream.next().await {
+                match m {
+                    Ok(Message::Binary(b)) => st.lock().unwrap().receive(&b),
+                    Ok(Message::Close(f)) => {
+                        st.lock().unwrap().closed = Some(f.map(|f| (u16::from(f.code), f.reason.to_string())).unwrap_or((1005, String::new())));
+                        break;
+                    }
+                    Err(_) => break,
+                    _ => {}
+                }
+                ch.notify_waiters();
+            }
+            let mut s = st.lock().unwrap();
+            if s.closed.is_none() { s.closed = Some((1006, String::new())); }
+            // the calls still waiting are answered: the connection is gone
+            for (_, tx) in s.pending.drain() { let _ = tx.send(Err(disconnected())); }
+            drop(s);
+            ch.notify_waiters();
+        });
+        let c = Client { state, out, changed, sent: Arc::default(), opts };
+        c.wait(|s| !s.schema.is_empty() || s.closed.is_some(), c.opts.connect_timeout).await;
+        let closed = c.state().closed.clone();
+        if c.state().schema.is_empty() {
+            c.close();
+            return Err(match closed {
+                // another version of the protocol: the server said so as it closed
+                Some((code, reason)) if code == CLOSE_VERSION => {
+                    let (key, args) = refusal_of(&reason).unwrap_or(("net.version".into(), Val::map()));
+                    let n = |k: &str| args.get(k).and_then(Val::as_int).unwrap_or(0);
+                    let message = format!("Клиент устарел: он говорит на протоколе {}, сервер — на {}", n("client"), n("server"));
+                    CallError { code: code::VERSION.into(), key: key.clone(), message: message.clone(), value: val!({ "code": code::VERSION, "key": key, "args": args, "message": message }) }
+                }
+                Some((code, reason)) => offline(format!("закрыто ({code} {reason})")),
+                None => offline("нет HELLO".into()),
+            });
+        }
+        let pinger = c.clone();
+        tokio::spawn(async move { pinger.keep_alive().await });
+        Ok(c)
+    }
+
+    // a ping every PING_EVERY; no answer for DEAD_AFTER — the connection is closed (a server gone silent)
+    async fn keep_alive(self) {
+        let mut n = 0.0;
+        loop {
+            tokio::time::sleep(PING_EVERY).await;
+            if self.state().closed.is_some() { return; }
+            if self.state().pong_at.elapsed() > DEAD_AFTER {
+                self.close();
+                return;
+            }
+            n += 1.0;
+            self.send(&Pkt::Ping { n });
+        }
+    }
+
+    /// what the connection knows now (hold it briefly: the frames wait while it is held)
+    pub fn state(&self) -> MutexGuard<'_, State> { self.state.lock().unwrap() }
+
+    /// wait till cond holds (false — not in time)
+    pub async fn wait(&self, cond: impl Fn(&State) -> bool, timeout: Duration) -> bool {
+        let end = tokio::time::Instant::now() + timeout;
+        loop {
+            let n = self.changed.notified();
+            tokio::pin!(n);
+            n.as_mut().enable();
+            if cond(&self.state()) { return true; }
+            if tokio::time::timeout_at(end, n).await.is_err() { return cond(&self.state()); }
+        }
+    }
+    /// wait till cond holds: not in time — timeout, the connection gone — disconnected
+    pub async fn until(&self, cond: impl Fn(&State) -> bool, timeout: Duration) -> Result<(), CallError> {
+        if self.wait(|s| cond(s) || s.closed.is_some(), timeout).await {
+            if cond(&self.state()) { Ok(()) } else { Err(disconnected()) }
+        } else {
+            Err(CallError::own(code::TIMEOUT, "net.timeout", format!("Не дождались за {} с", timeout.as_secs())))
+        }
+    }
+    /// till the client has had tick n
+    pub async fn wait_tick(&self, n: u64) -> bool { self.wait(|s| s.mirror.tick >= n, secs(10.0)).await }
+
+    /// a call to an object: by its class (the first of it) or its id
+    pub async fn call(&self, obj: impl Into<ObjRef>, method: &str, args: Val) -> Result<Val, CallError> {
+        let (id, idx) = {
+            let s = self.state();
+            let o = match obj.into() {
+                ObjRef::Cls(c) => s.find(&c).cloned(),
+                ObjRef::Id(i) => s.objects.get(&i).cloned(),
+            };
+            let Some(o) = o else { return Err(CallError::own(code::NO_OBJECT, "net.no_object", "Этого объекта уже нет")) };
+            let Some(idx) = s.schema.get(o.class as usize).and_then(|c| c.rpc.iter().position(|m| m == method)) else {
+                return Err(CallError::own(code::NO_METHOD, "net.no_method", format!("Нет команды {}.{method}", o.cls)));
+            };
+            (o.id, idx as u32)
+        };
+        self.call_raw(id, idx, args).await
+    }
+    /// a call by the object's id and the method's index, as they travel
+    pub async fn call_raw(&self, id: u32, method: u32, args: Val) -> Result<Val, CallError> {
+        self.throttle().await;
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut s = self.state();
+            if s.closed.is_some() { return Err(disconnected()); }
+            let call = s.call_id();
+            s.pending.insert(call, tx);
+            s.send(&Pkt::Call { call, id, method, args });
+        }
+        match tokio::time::timeout(self.opts.call_timeout, rx).await {
+            Ok(r) => r.unwrap_or_else(|_| Err(disconnected())),
+            Err(_) => Err(CallError::own(code::TIMEOUT, "net.timeout", "Сервер не ответил")),
+        }
+    }
+    // no more than calls_per_second in any second: the rest wait their turn
+    async fn throttle(&self) {
+        if self.opts.calls_per_second == 0 { return; }
+        let mut sent = self.sent.lock().await;
+        loop {
+            let now = Instant::now();
+            while sent.front().is_some_and(|t| now.duration_since(*t) >= Duration::from_secs(1)) { sent.pop_front(); }
+            if sent.len() < self.opts.calls_per_second as usize {
+                sent.push_back(now);
+                return;
+            }
+            let wait = Duration::from_secs(1).saturating_sub(now.duration_since(*sent.front().unwrap())) + Duration::from_millis(5);
+            tokio::time::sleep(wait).await;
+        }
+    }
+    /// everything the server sent before now is here: a ping and its pong (the server answers in order)
+    pub async fn sync(&self) -> bool {
+        let n = {
+            let mut s = self.state();
+            -(s.call_id() as f64)
+        };
+        self.send(&Pkt::Ping { n });
+        self.wait(|s| s.pongs.contains(&n) || s.closed.is_some(), secs(10.0)).await
+    }
+    pub fn send(&self, p: &Pkt) { let _ = self.out.send(Wire::Frame(Bytes::from(p.encode()))); }
+    pub fn send_bytes(&self, b: Vec<u8>) { let _ = self.out.send(Wire::Frame(Bytes::from(b))); }
+
+    /// a device's token: its account, then into its pilot (the one asked, or the last one flown, or the first)
+    pub async fn login_token(&self, token: &str, pilot: Option<&str>) -> Result<(Val, Option<Val>), CallError> {
+        let r = self.call("Lobby", "loginToken", val!({ "token": token })).await?;
+        let acc = r.get("account").cloned().unwrap_or(Val::Null);
+        let id = pilot.map(str::to_string).or_else(|| acc.get("last").and_then(Val::as_str).map(str::to_string)).or_else(|| {
+            acc.get("pilots").and_then(Val::as_list).and_then(|l| l.first()).and_then(|p| p.get("id")).and_then(Val::as_str).map(str::to_string)
+        });
+        let pilot = match id {
+            Some(id) => Some(self.call("Account", "enter", val!({ "pilot": id })).await?.get("pilot").cloned().unwrap_or(Val::Null)),
+            None => None,
+        };
+        Ok((acc, pilot))
+    }
+    /// an API key (a bot); pilot — enter it at once (its id)
+    pub async fn login_key(&self, key: &str, pilot: Option<&str>) -> Result<Val, CallError> {
+        let mut a = val!({ "key": key });
+        if let Some(p) = pilot { a.set("pilot", p); }
+        self.call("Lobby", "loginKey", a).await
+    }
+    /// the account's pilot by id or name (any case); None — the first not locked
+    pub fn pick_pilot(&self, which: Option<&str>) -> Result<Val, CallError> {
+        let list = self.state().pilots();
+        let s = |p: &Val, k: &str| p.get(k).and_then(Val::as_str).unwrap_or("").to_string();
+        if list.is_empty() { return Err(CallError::own(code::NO_PILOT, "", "В аккаунте нет пилотов — заведите пилота в игре")); }
+        let Some(w) = which.map(str::trim).filter(|w| !w.is_empty()) else {
+            return Ok(list.iter().find(|p| !p.get("locked").is_some_and(Val::truthy)).unwrap_or(&list[0]).clone());
+        };
+        let q = w.to_lowercase();
+        list.iter().find(|p| s(p, "id") == w).or_else(|| list.iter().find(|p| s(p, "name").to_lowercase() == q)).cloned().ok_or_else(|| {
+            let names: Vec<String> = list.iter().map(|p| s(p, "name")).collect();
+            CallError::own(code::NO_PILOT, "", format!("Нет пилота «{w}»; в аккаунте: {}", names.join(", ")))
+        })
+    }
+    /// into a pilot of the account (by id or name; None — the first free) and wait for its objects
+    pub async fn enter(&self, which: Option<&str>) -> Result<Val, CallError> {
+        let p = self.pick_pilot(which)?;
+        let id = p.get("id").and_then(Val::as_str).unwrap_or("").to_string();
+        if self.pilot().map(|x| x.str("id").to_string()) != Some(id.clone()) {
+            self.call("Account", "enter", val!({ "pilot": id.as_str() })).await?;
+            self.until(|s| s.pilot().is_some_and(|x| x.str("id") == id) && s.ship().is_some(), secs(15.0)).await?;
+        }
+        Ok(p)
+    }
+
+    pub fn find(&self, cls: &str) -> Option<Obj> { self.state().find(cls).cloned() }
+    pub fn pilot(&self) -> Option<Obj> { self.find("Pilot") }
+    pub fn ship(&self) -> Option<Obj> { self.state().ship().cloned() }
+    pub fn account(&self) -> Option<Obj> { self.find("Account") }
+    pub fn me(&self) -> Option<Id> { self.state().me() }
+    /// the events so far, taken
+    pub fn take_events(&self) -> Vec<Event> { std::mem::take(&mut self.state().events) }
+    pub fn closed(&self) -> bool { self.state().closed.is_some() }
+    /// the flight found to differ: the view asked anew by the client itself (on by default) or left to the caller
+    pub fn auto_resync(&self, on: bool) { self.state().auto_resync = on; }
+    pub fn close(&self) { let _ = self.out.send(Wire::Close); }
+}
+
+/// An object to call: its class's name (the first of it) or its id.
+pub enum ObjRef {
+    Cls(String),
+    Id(u32),
+}
+impl From<&str> for ObjRef { fn from(s: &str) -> ObjRef { ObjRef::Cls(s.to_string()) } }
+impl From<u32> for ObjRef { fn from(i: u32) -> ObjRef { ObjRef::Id(i) } }
+impl From<&Obj> for ObjRef { fn from(o: &Obj) -> ObjRef { ObjRef::Id(o.id) } }

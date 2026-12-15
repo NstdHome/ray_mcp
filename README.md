@@ -1,330 +1,377 @@
 # ray_mcp — боты и ИИ-агенты для игры «Луч»
 
-> **English summary.** A starter kit for writing bots and AI agents for «Луч» (project Ray), a browser space game
-> in the spirit of EVE Online. It contains a zero-dependency protocol client in **TypeScript** (Node ≥ 22.12, run
-> directly with `--experimental-strip-types`) and in **Python** (3.11+, stdlib only, including its own asyncio
-> WebSocket client), a mining bot in both languages (in TypeScript also as a library class, to run on many pilots),
-> a watcher, an **MCP server** that exposes a pilot's ship as tools to Claude Code / Claude Desktop, and an **LLM
-> agent loop** over the Anthropic Messages API (official `anthropic` SDK — the only dependency, and only for that
-> example). The server sends each ship once and then only its course changes; both clients fly every ship themselves
-> with the game's own deterministic flight code and get the server's numbers bit for bit (`ts/flight`, a copy of
-> the game's files, and `python/ray_mcp/flight.py`, its Python port).
-> The wire protocol is documented in [PROTOCOL.md](PROTOCOL.md). Docs and logs are in Russian; code identifiers
-> are in English. Set `RAY_URL` (default `ws://localhost:8773/ws`) and `RAY_KEY` (an API key from the game's
-> *Профиль → Ключи API*); `RAY_LANG=en` makes the server's errors and notices English (every one also carries a
-> dictionary key — see `lang/en.json`). MIT license.
+> **English summary.** Everything needed to write bots and AI agents for «Луч» (project Ray), a browser space game
+> in the spirit of EVE Online. A Rust workspace: `ray-proto` is the wire protocol (binary WebSocket frames in
+> postcard), its values, and the ships' flight computed bit for bit as the server computes it; `ray-client` is an
+> async client for bots (tokio); `ray-mcp` is an MCP server (stdio, the official Rust SDK `rmcp`) that turns a
+> pilot's ship into tools for any MCP client, such as Claude Code or Claude Desktop; `ray-miner` is an example mining
+> bot, a program and a library; `ray-proto-wasm` is the protocol and the flight compiled to WebAssembly, the npm
+> package `ray-proto` for bots in JavaScript. [PROTOCOL.md](PROTOCOL.md) describes the protocol in enough detail to
+> write a client from scratch in any language. Set `RAY_URL` (default `ws://127.0.0.1:8771/ws`; on a site
+> `wss://<site>/ws`) and `RAY_KEY` (an API key from the game's *Профиль → Ключи API*); `RAY_LANG=en` makes the game's
+> own messages English. Docs and logs are in Russian, code identifiers in English. MIT license.
 
-Шаблон для тех, кто хочет, чтобы в «Луче» летал не только он сам: клиент протокола игры на TypeScript и Python без
-единой зависимости, готовый бот-шахтёр на обоих языках, наблюдатель, MCP-сервер, через который корабль пилота
-становится набором инструментов для Claude, и ИИ-агент на Anthropic Messages API.
+Всё, чтобы в «Луче» летал не только сам игрок: протокол игры и полёт кораблей на Rust, клиент для ботов, MCP-сервер,
+через который корабль пилота становится набором инструментов для ИИ, пример бота-шахтёра и npm-пакет для ботов на
+JavaScript.
 
 ## Что внутри
 
-| Часть | TypeScript | Python |
-|---|---|---|
-| Клиент протокола | `ts/src/client.ts` | `python/ray_mcp/client.py` |
-| Полёт кораблей (до бита как у игры) | `ts/flight/*.js` — копии файлов игры | `python/ray_mcp/flight.py` |
-| Клиент WebSocket | встроенный в Node | `python/ray_mcp/ws.py` (RFC 6455 на asyncio) |
-| Шахтёр — библиотека | `ts/src/miner.ts` (класс `Miner`) | — |
-| Бот-шахтёр | `ts/examples/miner.ts` | `python/examples/miner.py` |
-| Наблюдатель | `ts/examples/watch.ts` | — |
-| Инструменты для ИИ | `ts/src/tools.ts` | `python/ray_mcp/tools.py` |
-| MCP-сервер (stdio) | `ts/mcp/server.ts` | — |
-| ИИ-агент (Messages API) | — | `python/examples/llm_agent.py` |
+| Крейт | Что это |
+|---|---|
+| `ray-proto` | Протокол: пакеты и их двоичная кодировка (postcard), значения `Val`, версия, коды ошибок (`protocol.rs`, `val.rs`). Полёт кораблей до бита, как у сервера (`motion.rs`, `detmath.rs`), зеркало космоса пилота (`mirror.rs`), плавные кадры между тиками для рисования (`ballpark.rs`). Без ввода-вывода и без правил игры. |
+| `ray-client` | Клиент для ботов на tokio: соединение, сетевые объекты с их состоянием, вызовы, события, сообщения игры, зеркало космоса. `mock.rs` — подставной сервер для тестов. |
+| `ray-mcp` | MCP-сервер (stdio, на официальном Rust SDK `rmcp`): корабль пилота как 14 инструментов. |
+| `ray-miner` | Пример бота — шахтёр: программа и библиотека. |
+| `ray-proto-wasm` | `ray-proto` в WebAssembly для Node.js — npm-пакет `ray-proto`: пакеты, версия, зеркало космоса. |
 
-Описание протокола — [PROTOCOL.md](PROTOCOL.md): пакеты, вход, все классы с методами и событиями, обзор космоса и
-полёт, коды ошибок, пределы, настоящий обмен с сервером, язык сообщений. Словари ошибок и сообщений — `lang/ru.json`,
-`lang/en.json` (копии словарей игры).
+Протокол описан в [PROTOCOL.md](PROTOCOL.md): соединение, кодировка кадров до байта, вход, все классы с методами и
+событиями, обзор космоса и полёт, коды ошибок, пределы, настоящий обмен с сервером.
 
-**Этот репозиторий — подмодуль.** Он живёт внутри игры (`ray/ray_mcp`) и внутри ботов, которые на нём построены: свой
-проект бота подключает его так же —
-
-```bash
-git submodule add https://github.com/NstdHome/ray_mcp.git ray_mcp
-```
-
-и берёт клиент, полёт и шахтёра отсюда: `import { RayClient } from './ray_mcp/ts/src/client.ts'`.
+**Всё об игре боту присылает сервер.** Корабли, модули, руда, расы, системы и правила полёта приходят в первом пакете
+(HELLO), сообщения игры — готовыми словами на языке соединения. В репозиторий ничего из игры не зашито: бот работает с
+тем сервером, к которому подключился.
 
 **Полёт клиент считает сам.** Сервер присылает корабль один раз, а дальше только повороты его курса; места и скорости
 между ними клиент получает теми же подшагами, что сервер, до бита — корабль на орбите не стоит ни байта. Раз в 5 тиков
-сервер присылает контрольную сумму; не сошлась — клиент сам просит обзор заново. У клиента `sums` и `lost` — сколько
-сумм сошлось и сколько раз пришлось брать обзор заново (должно быть 0).
+сервер присылает контрольную сумму; не сошлась — клиент сам просит обзор заново. Всё это уже сделано в `ray-proto`, и
+им пользуются `ray-client` и npm-пакет.
 
-## Быстрый старт
+## Сборка
 
-Нужно: **Node.js 22.12+** (для TypeScript) и/или **Python 3.11+**. Ничего устанавливать не надо — ни `npm install`,
-ни `pip install`.
-
-1. **Ключ API.** В игре: **Профиль → Ключи API → Создать**. Имя ключа (например «шахтёр») игрок будет видеть рядом с
-   каждым приказом бота. Ключ показывается один раз — сохраните его. В аккаунте до 5 ключей; удалённый ключ сразу
-   отключает своих ботов.
-2. **Переменные окружения.**
-
-   ```bash
-   export RAY_URL=ws://localhost:8773/ws     # адрес игры (wss://… для сервера за TLS); это значение по умолчанию
-   export RAY_KEY=ray_ВАШ_КЛЮЧ
-   export RAY_PILOT=Имя                     # необязательно: каким пилотом летать (без него — первый, что не ждёт подписки)
-   export RAY_LANG=en                       # необязательно: язык ошибок и сообщений игры — ru (по умолчанию) или en
-   ```
-
-   В PowerShell: `$env:RAY_KEY = "ray_ВАШ_КЛЮЧ"`.
-3. **Запуск шахтёра.**
-
-   ```bash
-   npm run miner                             # TypeScript (то же: node --experimental-strip-types --experimental-websocket ts/examples/miner.ts)
-   python python/examples/miner.py           # Python
-   ```
-
-Ключ нигде не сохраняйте в файлах репозитория: только в окружении или в локальном конфиге, который не уходит в git.
-
-## Шахтёр
-
-Отстыковывается, варпает к ближайшему поясу астероидов, подлетает к ближайшему камню, захватывает его, включает все
-буры; когда трюм почти полон — летит домой, причаливает и перекладывает руду в ангар. И снова. Каждый шаг — в лог:
-
-```text
-02:55:47 Отстыковываюсь от «Литейня Долы»
-02:55:47 Варп к поясу «Дола — Пояс 1» (yarilo.b1), до него 415 383 км
-02:56:11 Цель: астероид «Оливин» a9 — 10 983 ед. руды, 7,3 км
-02:56:13 Цель захвачена
-02:56:14 Буры работают: 2 шт. по «Оливин»
-02:56:43 Трюм заполнен на 22 % — лечу домой, на «Литейня Долы»
-02:57:03 Выгрузил руду в ангар: 880 ед. (Оливин × 880)
-```
-
-Ключи (одинаковые у TS и Python):
-
-| Ключ | Что |
-|---|---|
-| `--pilot ИМЯ` | пилот по имени или id (иначе `RAY_PILOT`, иначе первый, что не ждёт подписки) |
-| `--belt ID` | пояс (`yarilo.b2` или имя); без него — ближайший, где есть камни |
-| `--full 0.95` | с какой заполненности трюма лететь домой |
-| `--once` | один рейс и выход |
-| `--max-seconds N` | выйти через N секунд |
-| `--url URL` | адрес игры вместо `RAY_URL` |
-
-В конце печатается строка `СВОДКА {…}` в JSON — её читают тесты; в ней и `sums`/`lost` — сверки полёта с сервером.
-Связь пропала — шахтёр переподключается с нарастающей паузой (1 → 30 с); пилот ждёт его в игре 2 минуты, корабль за
-это время никуда не девается.
-
-В TypeScript тот же шахтёр — класс библиотеки: так один процесс ведёт сколько угодно пилотов аккаунта, каждого своим
-соединением.
-
-```ts
-import { Miner } from './ts/src/miner.ts';
-import { makeLog } from './ts/src/format.ts';
-
-const m = new Miner({ key: process.env.RAY_KEY, pilot: 'Стриж-137', log: makeLog('[Стриж] ') });
-const { code, summary } = await m.run();   // m.stop() — остановить
-```
-
-В аккаунте до 20 пилотов: три бесплатно, остальные с подпиской. Пилоты сверх трёх без подписки ждут (`locked` в
-карточке): войти в них нельзя (`pilot_locked`).
-
-## Наблюдатель
+Нужен Rust (stable, через [rustup](https://rustup.rs)).
 
 ```bash
-npm run watch -- --pilot Имя              # или node --experimental-strip-types --experimental-websocket ts/examples/watch.ts
+git clone https://github.com/NstdHome/ray_mcp.git
+cd ray_mcp
+cargo build --release
 ```
 
-Входит тем же ключом в того же пилота и печатает, что с ним происходит: приказы ботов («Бот «шахтёр» приказал:
-Ship.warpTo(target="yarilo.b1")»), сообщения игры, выход и причаливание, захваты, модули, трюм, раз в 10 с —
-положение. Сам ничего не приказывает. Ключи: `--every 10`, `--max-seconds N`.
+Программы появятся в `target/release/`: `ray-mcp` и `ray-miner` (на Windows — `ray-mcp.exe` и `ray-miner.exe`).
 
-## MCP-сервер: корабль как инструменты для Claude
+## Ключ API и адрес игры
 
-`ts/mcp/server.ts` — сервер MCP по stdio (JSON-RPC 2.0: `initialize`, `ping`, `tools/list`, `tools/call`). С игрой
-соединяется при первом вызове инструмента и переподключается сам. Инструменты:
+1. **Ключ.** В игре: **Профиль → Ключи API → Создать**. Имя ключа (например «шахтёр») игрок видит рядом с каждым
+   приказом бота. Ключ показывается один раз — сохраните его. В аккаунте до 5 ключей; удалённый ключ сразу отключает
+   своих ботов.
+2. **Переменные окружения** — их читают `ray-mcp` и `ray-miner`:
 
-| Инструмент | Что делает |
-|---|---|
-| `status` | где пилот, полёт, цели, модули, трюм, дом, новые сообщения игры |
-| `look_around {kind?, limit?}` | ближайшие астероиды, корабли, станции, пояса, планеты с id и расстояниями |
-| `undock` / `dock {station?}` | выйти в космос / причалить (без станции — домой) |
-| `warp_to {target, distance?}` | варп к поясу, станции, планете |
-| `approach {target}`, `orbit {target, range?}`, `stop` | полёт |
-| `lock {target}` | захватить цель (ждёт конца захвата) |
-| `activate_drills {target?}` / `deactivate_modules` | буры по захваченному астероиду / выключить всё |
-| `cargo`, `unload` | трюм и ангар / руду из трюма в ангар (на станции) |
-| `wait {seconds}` | подождать до 120 с; вернётся раньше, если трюм полон, причалили или вышли из варпа |
+| Переменная | Что | По умолчанию |
+|---|---|---|
+| `RAY_URL` | адрес игры: `wss://САЙТ_ИГРЫ/ws`, где `САЙТ_ИГРЫ` — сайт, на котором вы играете | `ws://127.0.0.1:8771/ws` |
+| `RAY_KEY` | ключ API, `ray_…` | — (обязателен) |
+| `RAY_PILOT` | каким пилотом летать: имя или id | первый пилот, который не ждёт подписки |
+| `RAY_LANG` | язык сообщений игры: `ru` или `en` | `ru` |
+| `RAY_BELT` | только шахтёр: пояс астероидов, ключ (`yarilo.b1`) или название | ближайший с астероидами |
 
-**Claude Code:**
+Ключ — как пароль: по нему можно управлять всеми пилотами аккаунта. Не кладите его в репозиторий; `.mcp.json`,
+`claude_desktop_config.json` и `.env` в этом репозитории уже в `.gitignore`.
+
+## MCP-сервер: корабль пилота для ИИ
+
+`ray-mcp` — MCP-сервер на stdio. Отдельного ИИ-агента в репозитории нет: его роль играет любой MCP-клиент (Claude
+Code, Claude Desktop или другой) — он читает описания инструментов и сам ведёт корабль.
+
+**Claude Code.** Соберите сервер и добавьте его:
 
 ```bash
-claude mcp add ray -e RAY_URL=ws://localhost:8773/ws -e RAY_KEY=ray_ВАШ_КЛЮЧ -e RAY_PILOT=Имя \
-  -- node --experimental-strip-types --experimental-websocket --disable-warning=ExperimentalWarning /путь/к/ray_mcp/ts/mcp/server.ts
+cargo build --release -p ray-mcp
+claude mcp add ray -e RAY_URL=wss://САЙТ_ИГРЫ/ws -e RAY_KEY=ray_ВАШ_КЛЮЧ -e RAY_PILOT=Имя -- /путь/к/ray_mcp/target/release/ray-mcp
 ```
 
-Или файлом `.mcp.json` в проекте (ключ — из окружения, в файл его не пишите):
+На Windows путь — к `ray-mcp.exe`, например `C:/путь/к/ray_mcp/target/release/ray-mcp.exe`. `claude mcp list` покажет
+сервер; с `--scope user` он будет доступен во всех проектах, а не только в текущем. Дальше — обычной просьбой:
+«Посмотри status и накопай полный трюм руды».
+
+**Claude Desktop.** Добавьте сервер в `claude_desktop_config.json` (Settings → Developer → Edit Config; на Windows
+файл лежит в `%APPDATA%\Claude\`, на macOS — в `~/Library/Application Support/Claude/`) и перезапустите приложение:
 
 ```json
 {
   "mcpServers": {
     "ray": {
-      "command": "node",
-      "args": ["--experimental-strip-types", "--experimental-websocket", "--disable-warning=ExperimentalWarning",
-               "/путь/к/ray_mcp/ts/mcp/server.ts"],
-      "env": { "RAY_URL": "ws://localhost:8773/ws", "RAY_KEY": "${RAY_KEY}", "RAY_PILOT": "Имя" }
+      "command": "C:/путь/к/ray_mcp/target/release/ray-mcp.exe",
+      "env": {
+        "RAY_URL": "wss://САЙТ_ИГРЫ/ws",
+        "RAY_KEY": "ray_ВАШ_КЛЮЧ",
+        "RAY_PILOT": "Имя"
+      }
     }
   }
 }
 ```
 
-**Claude Desktop** — `claude_desktop_config.json` (Настройки → Разработчик → Изменить конфиг), тот же блок
-`mcpServers`, только ключ вписывается значением (подстановки `${…}` там нет — не делитесь этим файлом). На Windows путь
-пишется с прямыми слешами: `C:/work/ray/ray_mcp/ts/mcp/server.ts`.
+`command` — абсолютный путь к собранному `ray-mcp`.
 
-Дальше можно просто попросить: «Выйди в космос, накопай руды и привези на станцию». Журнал сервера идёт в stderr
-(`[ray-mcp] …`), в stdout — только протокол.
+Как он работает:
 
-## ИИ-агент на Anthropic Messages API
+- К игре подключается при первом вызове инструмента и заново — если связь пропала. Входит по ключу пилотом
+  `RAY_PILOT`.
+- Нет ключа — инструмент отвечает ошибкой с подсказкой, где его взять; сам сервер продолжает работать.
+- Инструменты отвечают по-русски; `RAY_LANG=en` переводит на английский только слова самой игры (ошибки и сообщения).
+- Свой журнал пишет в stderr с меткой `[ray-mcp]`; stdout занят протоколом MCP.
+- Отказ игры (цель далеко, корабль в варпе…) приходит ответом инструмента с причиной — по нему агент решает, что делать
+  дальше.
 
-`python/examples/llm_agent.py` — свой цикл вызова инструментов поверх Messages API через официальный SDK
-`anthropic` (это единственная зависимость шаблона, и нужна она только этому примеру). Инструменты те же, что у
-MCP-сервера. Модель получает цель, сама вызывает `status`, `warp_to`, `lock`… и пишет по фразе о каждом шаге.
+Инструменты:
 
-```bash
-pip install anthropic
-ant auth login                             # или задайте ANTHROPIC_API_KEY
-python python/examples/llm_agent.py --goal "добывай руду и вози на станцию" --max-steps 100
-```
-
-Доступ к API: проще всего войти через браузер командой `ant auth login` (аккаунт Claude Console, ключ создавать
-не надо) — SDK сам находит этот вход. Или создайте ключ API в Claude Console и задайте `ANTHROPIC_API_KEY`.
-
-| Переменная / ключ | Что |
+| Инструмент | Что делает |
 |---|---|
-| `ANTHROPIC_API_KEY` | ключ API, если вход не через `ant auth login` |
-| `RAY_AI_MODEL` | модель, по умолчанию `claude-opus-5-5` |
-| `RAY_AI_EFFORT` | глубина размышлений: `low`, `medium` (по умолчанию), `high`, `xhigh`, `max` |
-| `ANTHROPIC_BASE_URL` | другой адрес API (тесты подставляют поддельный) |
-| `--goal ТЕКСТ` | цель (по умолчанию «добывай руду и вози на станцию») |
-| `--max-steps N` | сколько ответов модели самое большее (по умолчанию 200) — это и есть бюджет |
-| `--max-seconds N` | выйти через N секунд |
+| `status` | где пилот и корабль, полёт и скорость, захваченные цели, модули, трюм, домашняя станция, новые сообщения игры |
+| `look_around` | ближайшее с расстоянием до поверхности; `kind`: `all`, `asteroid`, `ship`, `station`, `belt`, `planet`, `star`; `limit` 1…50 (10) |
+| `undock` | выйти со станции в космос |
+| `dock` | причалить к `station` (по умолчанию — к домашней): в дальности — сразу, рядом — подлёт, далеко — варп |
+| `warp_to` | варп к `target`; `distance` 0…100 000 м — выйти из варпа раньше |
+| `approach` | подлететь к `target` |
+| `orbit` | кружить вокруг `target` на `range` 0…200 000 м (5000) |
+| `stop` | остановиться |
+| `lock` | захватить `target` (астероид или корабль); ждёт конца захвата |
+| `activate_drills` | включить все буры по захваченному астероиду `target` (по умолчанию — по первому захваченному) |
+| `deactivate_modules` | выключить работающие модули (бур дорабатывает цикл) |
+| `cargo` | что в трюме, а на станции — и в ангаре |
+| `unload` | на станции: вся руда из трюма в ангар |
+| `wait` | ждать `seconds` (1…120); вернётся раньше, если корабль причалил, вышел со станции, вышел из варпа, буры встали или трюм полон |
 
-Агент повторяет запрос при 429/5xx/529 (это делает SDK), кэширует начало разговора (`cache_control`), историю
-только дописывает (ответ модели — как пришёл, с блоками размышлений), а когда она становится длинной — начинает
-разговор заново с целью и текущим состоянием. Если модель отказалась отвечать, сервер API сам переспрашивает другую
-модель (`fallbacks: "default"`; для моделей, которые это умеют). В конце — `СВОДКА` с числом
-шагов и токенов. **Каждый шаг стоит денег** — начинайте с малого `--max-steps`.
+`target` и `station` — id из `look_around` или `status`: число (астероид, корабль) или ключ небесного тела
+(`yarilo.st1`, `yarilo.b1`).
 
-## Свой бот
-
-TypeScript:
-
-```ts
-import { RayClient } from './ts/src/client.ts';
-
-const c = await RayClient.connect();          // RAY_URL или ws://localhost:8773/ws
-await c.loginKey();                           // RAY_KEY
-await c.enter();                              // RAY_PILOT или первый, что не ждёт подписки
-c.on('notice', text => console.log('Игра:', text));
-if (c.docked) await c.undock();
-await c.until(() => c.me, { what: 'корабля в космосе' });
-const belt = c.nearest('belt')[0];
-await c.warpTo(belt.id);
-```
-
-Python:
-
-```python
-import asyncio, sys
-sys.path.insert(0, 'python')
-from ray_mcp import RayClient
-
-async def main():
-    c = await RayClient.connect()
-    await c.login_key()
-    await c.enter()
-    c.on('notice', lambda text: print('Игра:', text))
-    if c.docked:
-        await c.undock()
-    await c.until(lambda: c.me, what='корабля в космосе')
-    belt = c.nearest('belt')[0]
-    await c.warp_to(belt['id'])
-    await c.close()
-
-asyncio.run(main())
-```
-
-Клиент держит модель мира сам: `c.pilot`, `c.ship`, `c.cargo`, `c.modules`, `c.station`, `c.view` (что знает
-корабль; места кораблей в нём клиент считает каждый тик), `c.celestials`, `c.asteroids()`, `c.ships()`, `c.me`;
-`until(условие)` ждёт, пока условие станет истинным (проверяется после каждого пакета). Ошибки сервера — `RayError` с `code` из [PROTOCOL.md](PROTOCOL.md#10-коды-ошибок), точной
-причиной `key` и `args` и текстом `message` на языке соединения; у сообщений игры в `c.notices` — `key`, `args`, `text`.
-Ветвитесь по `code` или `key`, а не по тексту: его язык задаёт `RAY_LANG` (или опция `lang`). Все ключи с текстами —
-`lang/ru.json` и `lang/en.json`, подробности — [PROTOCOL.md](PROTOCOL.md#13-язык-сообщений-ключи-и-словари).
-Сервер **принимает приказ сразу, а исполняет на следующем тике**: ответ `true` значит «принято», подтверждение — в
-событиях, а то, что сорвалось на тике, приходит сообщением игры (`notice`).
-
-## Честная игра
-
-- **Бюджет вызовов.** Сервер принимает не больше 30 вызовов в секунду на соединение; клиенты здесь сами держат 25.
-  Не опрашивайте сервер в цикле — состояние приходит само (события и TICK раз в секунду), ждите через `until`.
-- **Одно соединение на бота.** Пилотом могут управлять сразу до 4 соединений (браузер игрока и боты); пятое
-  вытесняет самое старое. Не открывайте лишних и переподключайтесь с паузой, а не в цикле.
-- **Игрок видит всё.** Каждый приказ бота приходит игроку событием `acted` с именем ключа, а в списке пилотов видно,
-  какие боты подключены. Бот — помощник игрока, а не невидимка.
-- **Ключ — как пароль.** Не публикуйте его, не кладите в репозиторий; утёк — удалите в профиле, боты на нём
-  отключатся сразу.
-- **ИИ стоит денег.** Ставьте `--max-steps` и следите за сводкой токенов.
-
-## Проверки
+## Пример: шахтёр
 
 ```bash
-npm test                    # всё по очереди (около 2 минут)
-npm run test:ws             # клиент WebSocket на Python: локальный сервер, без сети и без игры
-npm run test:flight         # полёт до бита: ts/flight — как в игре, Python — как ts/flight
-npm run sync:flight         # взять ts/flight из игры заново (после правки полёта в игре)
-npm run test:mcp            # MCP-сервер против игры в памяти
-npm run test:agent          # ИИ-агент с поддельным Anthropic API (настоящий API не вызывается; нужен pip install anthropic)
-npm run test:lang           # словари и язык сообщений (?lang=) у клиентов TypeScript и Python
-npm run test:e2e            # оба шахтёра одновременно, по рейсу каждый
+export RAY_URL=wss://САЙТ_ИГРЫ/ws
+export RAY_KEY=ray_ВАШ_КЛЮЧ
+export RAY_PILOT=Имя                 # необязательно
+cargo run --release -p ray-miner -- --once
 ```
 
-Проверкам с игрой нужна копия кода игры (её в этом репозитории нет): папка `eva/game` — путь задаёт `RAY_GAME`,
-иначе ищется игра вокруг этого репозитория (он — подмодуль игры, `ray/ray_mcp`) или `../ray/eva/game` рядом с ним.
-Без неё такие проверки пропускаются (полёт Python против `ts/flight` проверяется и без неё). Игра запускается
-в памяти (`tools/mem-server.mjs` игры) на свободном порту, аккаунт и ключ создаются на лету.
+В PowerShell переменные задаются так: `$env:RAY_KEY = "ray_ВАШ_КЛЮЧ"`.
 
-## Устройство
+Шахтёр выходит со станции, варпает к поясу, подлетает к ближайшему астероиду, захватывает его и включает все буры;
+когда трюм почти полон — летит на домашнюю станцию, перекладывает руду в ангар и начинает заново. Каждый шаг пишет в
+журнал по-русски.
 
-```text
-PROTOCOL.md               протокол и объектная модель
-lang/ru.json, lang/en.json  ключи ошибок и сообщений игры с текстами (копии; в игре: node tools/lang-json.mjs <сюда>/lang)
-package.json              скрипты npm (зависимостей нет)
-tsconfig.json             для редактора (проверка типов: tsc --noEmit, если он у вас есть)
-pyproject.toml            пакет ray_mcp (зависимостей нет)
-tools/sync-flight.mjs     ts/flight из игры; --check — те же ли файлы
-ts/
-  flight/detmath.js       e^x как в fdlibm — копия файла игры
-  flight/motion.js        шаг полёта, варп, motionHash — копия файла игры
-  flight/mirror.js        что пилот знает о космосе и его полёт — копия файла игры
-  src/protocol.ts         номера пакетов, коды ошибок, формы состояний
-  src/client.ts           RayClient: соединение, объекты, вызовы, обзор и полёт, ожидание условий
-  src/miner.ts            Miner — шахтёр как класс библиотеки
-  src/format.ts           журнал, расстояния и объёмы по-русски, разбор ключей командной строки
-  src/tools.ts            инструменты для ИИ (общие с MCP)
-  examples/miner.ts       бот-шахтёр из командной строки
-  examples/watch.ts       наблюдатель
-  mcp/server.ts           MCP-сервер по stdio
-  types/node-lite.d.ts    минимум типов Node для редактора
-python/
-  ray_mcp/ws.py          клиент WebSocket (RFC 6455, asyncio, ws:// и wss://)
-  ray_mcp/client.py      RayClient — тот же API в snake_case
-  ray_mcp/flight.py      полёт до бита — перевод ts/flight на Python
-  ray_mcp/tools.py       инструменты для ИИ (те же, что у MCP)
-  ray_mcp/fmt.py         журнал и числа по-русски
-  examples/miner.py       бот-шахтёр
-  examples/llm_agent.py   ИИ-агент на Messages API
-tests/
-  run.mjs                 все проверки
-  test_ws.py              клиент WebSocket
-  flight.test.mjs         полёт до бита: игра, TypeScript, Python (flight_check.py — сторона Python)
-  mcp.test.mjs            MCP-сервер
-  agent.test.mjs          ИИ-агент с поддельным API
-  lang.test.mjs           словари и язык сообщений
-  e2e.mjs                 сквозная: оба шахтёра
-  lib.mjs                 игра в памяти, маленький клиент протокола, запуск процессов
+| Ключ | Что |
+|---|---|
+| `--once` | один рейс и выход |
+| `--full 0.5` | с какой доли трюма лететь домой: 0,05…1 (по умолчанию 0,95) |
+| `--max-seconds 600` | закончить через столько секунд |
+| `--belt yarilo.b1` | пояс: ключ или название (или `RAY_BELT`); без него — ближайший с астероидами |
+
+- Связь пропала — подключается заново с растущей паузой (1 → 30 с); пилот ждёт его в игре 2 минуты.
+- Код выхода: 0 — сделал, что просили; 1 — отказ, после которого пробовать снова бессмысленно (ключ не подошёл, ключу
+  так нельзя, нет пилота, пилот ждёт подписки, неверный запрос); 2 — нет ключа.
+- Последняя строка — `СВОДКА Summary { … }`: сколько раз вышел, варпал, захватил, накопал, причалил, выгрузил, рейсов,
+  переподключений; `sums` — сколько контрольных сумм полёта сошлось, `lost` — сколько раз пришлось брать обзор заново
+  (должно быть 0); `reason` — почему закончил.
+
+Шахтёр — ещё и библиотека: в одной программе можно вести многих пилотов, каждого своим соединением.
+
+```rust
+use ray_miner::{Miner, MinerOptions};
+
+let mut m = Miner::new(MinerOptions { url, key, pilot: Some("Стриж-137".into()), ..Default::default() });
+let stop = m.stopper();              // stop.stop() из другой задачи — шахтёр заканчивает сразу
+let (code, summary) = m.run().await;
+```
+
+## npm-пакет для ботов на JavaScript
+
+`ray-proto-wasm` — тот же `ray-proto`, собранный в WebAssembly: разбор и сборка пакетов и зеркало космоса, которое
+летит до бита как сервер. Пакет собирается из исходников.
+
+Один раз поставить цель сборки и `wasm-bindgen` (его версия должна совпадать с версией крейта `wasm-bindgen` —
+0.2.130):
+
+```bash
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.130 --locked
+```
+
+Собрать (из корня `ray_mcp`):
+
+```bash
+cargo build -p ray-proto-wasm --target wasm32-unknown-unknown --release
+wasm-bindgen target/wasm32-unknown-unknown/release/ray_proto_wasm.wasm --target nodejs --out-dir ray-proto-wasm/pkg-node
+```
+
+Поставить в свой проект и подключить:
+
+```bash
+npm install /путь/к/ray_mcp/ray-proto-wasm
+```
+
+```js
+const P = require('ray-proto');      // в ES-модуле: import P from 'ray-proto'
+```
+
+Папка `pkg-node` — результат сборки, в git её нет.
+
+| Функция | Что |
+|---|---|
+| `constants()` | JSON-строка: `PROTOCOL_VERSION`, `CLOSE_VERSION`, номера пакетов `Pkt` (`HELLO` 0 … `PONG` 8) |
+| `withVersion(url)` | адрес с версией протокола: `…/ws?v=3` |
+| `decode(frame)` | кадр (`Uint8Array`) → JSON-строка пакета: `[0, schema, info]`, `[1, id, class, state]`, `[2, id]`, `[3, id, event, data]`, `[5, call, ok (0/1), value]`, `[6, tick, view]`, `[8, n]` |
+| `encodeCall(call, obj, method, argsJson)` | кадр вызова; `args` — JSON-строка |
+| `encodePing(n)`, `encodePong(n)` | кадры PING и PONG |
+| `new Mirror(rulesJson)` | зеркало космоса; `rulesJson` — настройка `rules` из `info.content.setting` |
+| `mirror.setCelestials(json)` | небесные тела системы: `Pilot.state.system.celestials` |
+| `mirror.setMe(id)` | свой корабль: `Ship.state.entity` (`undefined` — нет) |
+| `mirror.apply(frame)` | кадр TICK: применить и пролететь тик; `false` — сумма не сошлась, зовите `Ship.resync`; не TICK — исключение |
+| `mirror.ships()`, `mirror.rocks()` | JSON-строки: корабли `{id, name, hull, pos, vel, radius, vmax, mode, target, far, fx}` и астероиды `{id, type, name, pos, radius, qty, belt, far}` |
+| `mirror.tick`, `mirror.lost`, `mirror.clear()` | последний тик; потерял ли нить; забыть всё (при причаливании) |
+
+Пример: войти по ключу, выйти со станции и смотреть, что вокруг (Node.js 22 и новее — там есть встроенный
+`WebSocket`):
+
+```js
+const P = require('ray-proto');
+
+const ws = new WebSocket(P.withVersion(process.env.RAY_URL ?? 'ws://127.0.0.1:8771/ws'));
+ws.binaryType = 'arraybuffer';
+const objs = new Map(), waits = new Map();
+let schema, mirror, next = 1, lobby;
+const find = cls => [...objs.values()].find(o => o.cls === cls);
+const ship = () => objs.get(find('Pilot')?.state.ship);
+
+// вызов по именам: номер класса и метода берётся из схемы
+function call(obj, method, args = {}) {
+  const id = next++;
+  ws.send(P.encodeCall(id, obj.id, schema[obj.class].rpc.indexOf(method), JSON.stringify(args)));
+  return new Promise((ok, fail) => waits.set(id, [ok, fail]));
+}
+
+ws.onmessage = e => {
+  const frame = new Uint8Array(e.data);
+  const p = JSON.parse(P.decode(frame));
+  switch (p[0]) {
+    case 0:                                                   // HELLO
+      schema = p[1];
+      mirror = new P.Mirror(JSON.stringify(p[2].content.setting.find(s => s.id === 'rules')));
+      break;
+    case 1: {                                                 // ADD
+      const o = { id: p[1], class: p[2], cls: schema[p[2]].name, state: p[3] };
+      objs.set(o.id, o);
+      if (o.cls === 'Pilot') mirror.setCelestials(JSON.stringify(o.state.system.celestials));
+      if (o.cls === 'Lobby') lobby(o);
+      break;
+    }
+    case 2: objs.delete(p[1]); break;                         // REMOVE
+    case 3: {                                                 // EVENT
+      const o = objs.get(p[1]), ev = schema[o.class].events[p[2]];
+      if (ev === 'changed') Object.assign(o.state, p[3]);
+      if (ev === 'notice') console.log('игра:', p[3].text);
+      if (o.cls === 'Ship' && ev === 'changed' && p[3].entity === null) mirror.clear();   // причалил
+      break;
+    }
+    case 5: {                                                 // RESULT
+      const [ok, fail] = waits.get(p[1]); waits.delete(p[1]);
+      p[2] ? ok(p[3]) : fail(p[3]);
+      break;
+    }
+    case 6:                                                   // TICK
+      mirror.setMe(ship()?.state.entity ?? undefined);
+      if (!mirror.apply(frame)) call(ship(), 'resync').catch(() => {});
+      break;
+  }
+};
+
+new Promise(ok => { lobby = ok; }).then(async l => {
+  await call(l, 'loginKey', { key: process.env.RAY_KEY });
+  const pilot = find('Account').state.pilots.find(p => !p.locked);
+  await call(find('Account'), 'enter', { pilot: pilot.id });
+  if (!find('Pilot').state.inSpace) await call(find('Station'), 'undock');
+  setInterval(() => console.log(JSON.parse(mirror.rocks()).filter(r => !r.far).length, 'астероидов рядом'), 5000);
+}).catch(err => console.error(err.message ?? err));
+```
+
+## ray-client в своём проекте на Rust
+
+```toml
+[dependencies]
+ray-client = { git = "https://github.com/NstdHome/ray_mcp", rev = "<хеш коммита>" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+```
+
+`rev` закрепляет версию: протокол меняется вместе с сервером, и бот обновляется, когда вы этого хотите. Вместо `rev`
+можно указать `tag = "…"` или `branch = "main"`. Без них Cargo возьмёт последний коммит ветки по умолчанию и запишет
+его в `Cargo.lock`; `cargo update -p ray-client` подтянет новый. `ray-proto` отдельно подключать не нужно:
+`ray-client` открывает его как `ray_client::ray_proto` (а также `ray_client::protocol`, `ray_client::val` и макрос
+`ray_client::val!`).
+
+```rust
+use ray_client::{secs, val, CallError, Client};
+
+#[tokio::main]
+async fn main() -> Result<(), CallError> {
+    let url = std::env::var("RAY_URL").unwrap_or_else(|_| "ws://127.0.0.1:8771/ws".into());
+    let key = std::env::var("RAY_KEY").expect("нужен RAY_KEY");
+    let c = Client::connect(&url).await?;              // версия протокола (?v=3) добавится сама
+    c.login_key(&key, None).await?;
+    c.enter(None).await?;                              // пилот по имени или id; None — первый, кто не ждёт подписки
+    if c.state().docked() {
+        c.call("Station", "undock", val!({})).await?;
+        c.until(|s| s.in_space(), secs(15.0)).await?;
+    }
+    let s = c.state();
+    for t in s.things().iter().take(10) {
+        println!("{:>6} {:<9} {} — {:.0} м", t.id, t.kind, t.name, s.distance_to(t));
+    }
+    Ok(())
+}
+```
+
+Что клиент делает сам:
+
+- говорит серверу свою версию протокола; сервер другой версии — ошибка с кодом `version`;
+- держит состояние сетевых объектов (`c.state()`), сливает `changed`, копит события и сообщения игры (`notices`);
+- ведёт зеркало космоса и, если полёт разошёлся с сервером, сам просит обзор заново (`Ship.resync`); `sums` и `lost` в
+  состоянии — сколько сумм сошлось и сколько раз пришлось брать обзор заново;
+- сам себя ограничивает 25 вызовами в секунду (сервер отказывает после 30);
+- раз в 10 с шлёт PING; нет ответа 25 с — закрывает соединение. Заново не подключается — это решает бот (как
+  `ray-miner`).
+
+Ошибка вызова — `CallError { code, key, message, value }`: `code` — вид отказа (коды — в
+[PROTOCOL.md](PROTOCOL.md#12-коды-ошибок)), `message` — слова для человека.
+
+## Тесты
+
+```bash
+cargo test
+```
+
+Игра для тестов не нужна: `ray-client/src/mock.rs` — подставной сервер с тем же протоколом (схема, вход по ключу,
+пилоты, тики с контрольными суммами). Тесты проверяют:
+
+- `ray-proto` — пакеты и значения туда и обратно, тихий тик в несколько байт, отказ другой версии, предел
+  вложенности, математику fdlibm, кадры между тиками;
+- `ray-client` — версию и вход по ключу, совпадение полёта с подставным сервером и повторный обзор после расхождения,
+  слияние `changed`, сообщения игры и `kicked`, отказы (старая версия, обрыв, нет сервера);
+- `ray-mcp` — собранный сервер по stdio: `initialize`, список инструментов, `status`, `look_around`, приказ, отказы,
+  работу без ключа и с плохим ключом;
+- `ray-miner` — остановку шахтёра извне;
+- `ray-proto-wasm` — пакеты в JSON и обратно, полёт тика в зеркале и проверку его суммы.
+
+## Правила для ботов
+
+- Не больше 30 вызовов в секунду на соединение — лишние сервер отклоняет (`too_fast`).
+- Пилотом управляют до 4 соединений сразу (браузеры игрока и боты); пятое вытесняет самое старое.
+- Игрок видит каждый приказ бота: остальным соединениям пилота приходит событие `Pilot.acted` с именем ключа.
+- Бот по ключу управляет пилотами аккаунта, но не делами аккаунта: создать или удалить пилота, ключи, Google — нельзя.
+
+## Устройство репозитория
+
+```
+Cargo.toml              workspace: пять крейтов ниже
+ray-proto/src/          protocol.rs (пакеты, версия, коды ошибок), val.rs (значения), motion.rs и detmath.rs (полёт),
+                        mirror.rs (зеркало космоса), ballpark.rs (кадры между тиками)
+ray-client/src/         lib.rs (клиент), mock.rs (подставной сервер для тестов)
+ray-client/tests/       тесты клиента
+ray-mcp/src/            main.rs (MCP-сервер на rmcp), tools.rs (инструменты), format.rs (числа по-русски)
+ray-mcp/tests/          тесты MCP-сервера по stdio
+ray-miner/src/          lib.rs (шахтёр), main.rs (программа)
+ray-miner/tests/        тесты шахтёра
+ray-proto-wasm/         src/lib.rs (функции для JavaScript), package.json (npm-пакет ray-proto)
+PROTOCOL.md             описание протокола
 ```
 
 ## Лицензия

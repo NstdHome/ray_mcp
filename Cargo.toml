@@ -1,0 +1,11 @@
+[workspace]
+resolver = "2"
+members = ["ray-proto", "ray-client", "ray-mcp", "ray-miner", "ray-proto-wasm"]
+
+# Full debug info makes every test binary's .pdb about 50 MB on Windows; line tables keep a panic's file and line,
+# the libraries we only use need none and link faster without.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

@@ -1,0 +1,17 @@
+[package]
+name = "ray-client"
+version = "0.1.0"
+edition = "2021"
+description = "A client of the game «Луч» for bots: the binary protocol, the network objects, the pilot's mirror of space"
+license = "MIT"
+repository = "https://github.com/NstdHome/ray_mcp"
+publish = false
+# @category fast
+
+[dependencies]
+ray-proto = { path = "../ray-proto" }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+bytes = "1"

@@ -1,0 +1,14 @@
+[package]
+name = "ray-miner"
+version = "0.1.0"
+edition = "2021"
+description = "An example bot for «Луч»: a miner on ray-client — undock, warp to a belt, drill, home, unload, again"
+license = "MIT"
+repository = "https://github.com/NstdHome/ray_mcp"
+publish = false
+# @category fast
+
+[dependencies]
+ray-proto = { path = "../ray-proto" }
+ray-client = { path = "../ray-client" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }

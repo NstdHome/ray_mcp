@@ -1,0 +1,230 @@
+// A small stand-in for the game server, on ray-proto alone: the bots' side (this client, ray-mcp) is tested against it
+// without the game's own code. It speaks the protocol as the server does — the version asked in the address, HELLO with
+// a schema and a little content, the lobby, an API key, a pilot with its ship, cargo, a drill and a station — answers the
+// calls a bot makes, and sends what a test tells it (ticks, events, a close). A test sees the calls it got: `calls()`.
+//
+//   let m = Mock::start().await;                 // ws://127.0.0.1:port/ws
+//   let c = Client::connect(&m.url).await?;
+//   m.tick(view);                                // a tick's view, its check sum counted by the mock's own mirror
+// a value written as JSON (nested lists and maps)
+macro_rules! j { ($($t:tt)+) => { ray_proto::Val::from(serde_json::json!($($t)+)) } }
+use bytes::Bytes;
+use futures_util::{SinkExt, StreamExt};
+use ray_proto::mirror::Mirror;
+use ray_proto::motion::{Nav, Rules, Target};
+use ray_proto::protocol::{version_asked, version_refusal, ClassSchema, Entity, Motion, Pkt, View, CLOSE_VERSION, PROTOCOL_VERSION};
+use ray_proto::val::Val;
+use std::sync::{Arc, Mutex};
+use tokio::net::TcpListener;
+use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+use tokio_tungstenite::tungstenite::Message;
+
+pub const KEY: &str = "ray_good_key";
+pub const SHIP_ENTITY: u32 = 1001;
+pub const ROCK: u32 = 2001;
+pub const STATION: u32 = 1;
+pub const BELT: u32 = 2;
+const CLASSES: [(&str, &[&str], &[&str]); 7] = [
+    ("Lobby", &["loginGoogle", "loginKey", "loginToken", "register", "setLang"], &["kicked"]),
+    ("Account", &["createKey", "createPilot", "deletePilot", "dropKey", "enter", "leave", "linkGoogle", "unlinkGoogle"], &["changed"]),
+    ("Pilot", &["cheat", "chooseRace", "rename"], &["acted", "changed", "notice"]),
+    ("Ship", &["alignTo", "approach", "dock", "keepAtRange", "lock", "moveTo", "orbit", "resync", "setSpeed", "stop", "unlock", "warpTo"], &["changed"]),
+    ("Module", &["activate", "deactivate"], &["changed"]),
+    ("Inventory", &["move"], &["changed"]),
+    ("Station", &["board", "undock"], &["changed"]),
+];
+// the objects' ids on the connection
+pub const LOBBY: u32 = 1;
+pub const ACCOUNT: u32 = 2;
+pub const PILOT: u32 = 3;
+pub const SHIP: u32 = 4;
+pub const MODULE: u32 = 5;
+pub const CARGO: u32 = 6;
+pub const STATION_OBJ: u32 = 7;
+pub const HANGAR: u32 = 8;
+
+enum Cmd {
+    Send(Pkt),
+    Tick(View),
+    Close(u16, String),
+}
+
+/// The stand-in server: one connection at a time.
+pub struct Mock {
+    pub url: String,
+    cmd: Arc<Mutex<Option<mpsc::UnboundedSender<Cmd>>>>,
+    calls: Arc<Mutex<Vec<(String, Val)>>>,
+    /// the queries the sockets were opened with
+    pub queries: Arc<Mutex<Vec<String>>>,
+}
+
+pub fn rules() -> Val { j!({ "id": "rules", "grid": 250000, "warpMin": 150000, "warpAlign": 0.75, "warpCone": 10, "warpExit": 100, "warpBrake": 0.5, "approach": 50 }) }
+
+/// the content a HELLO carries: the rules of flight, an ore, a drill, a hull, a race and its home
+pub fn content() -> Val {
+    j!({
+        "setting": [rules(), { "id": "start", "system": "sys", "station": "sys.st1" }],
+        "type": [
+            { "id": "ore.x", "cat": "ore", "name": "Руда Икс", "volume": 1 },
+            { "id": "mod.drill", "cat": "module", "name": "Бур", "short": "Бур", "volume": 5, "yield": 10, "range": 12000, "cycle": 5 },
+            { "id": "hull.t", "cat": "hull", "name": "Таран", "volume": 1000, "cargo": 100 }
+        ],
+        "race": [{ "id": "earth", "name": "Земляне", "home": "sys.st1", "hull": "hull.t" }],
+        "system": [{ "id": "sys", "name": "Система" }]
+    })
+}
+
+fn celestials() -> Val {
+    j!([
+        { "id": STATION, "key": "sys.st1", "kind": "station", "name": "Станция", "pos": [0.0, 0.0, 0.0], "radius": 5000 },
+        { "id": BELT, "key": "sys.b1", "kind": "belt", "name": "Пояс", "pos": [400000.0, 0.0, 0.0], "radius": 1000 }
+    ])
+}
+
+/// the pilot's ship as it first comes into view: at rest 20 km from the rock
+pub fn ship_entity() -> Entity {
+    let motion = Motion { id: SHIP_ENTITY, pos: [380000.0, 0.0, 0.0], vel: [0.0; 3], vmax: 300.0, tau: 3.0, nav: Nav::default() };
+    Entity::Ship { name: "Стриж".into(), hull: "hull.t".into(), radius: 50.0, look: 7, motion, fx: vec![] }
+}
+pub fn rock_entity() -> Entity {
+    Entity::Rock { id: ROCK, ty: "ore.x".into(), name: "Камень".into(), pos: [400000.0, 0.0, 0.0], radius: 200.0, qty: 5000, seed: 1, belt: BELT }
+}
+
+impl Mock {
+    pub async fn start() -> Mock {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+        let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+        let m = Mock { url, cmd: Arc::default(), calls: Arc::default(), queries: Arc::default() };
+        let (cmd, calls, queries) = (m.cmd.clone(), m.calls.clone(), m.queries.clone());
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (tx, rx) = mpsc::unbounded_channel();
+                *cmd.lock().unwrap() = Some(tx);
+                tokio::spawn(serve(stream, rx, calls.clone(), queries.clone()));
+            }
+        });
+        m
+    }
+    /// the calls the mock got: (Class.method, args)
+    pub fn calls(&self) -> Vec<(String, Val)> { self.calls.lock().unwrap().clone() }
+    pub fn called(&self, what: &str) -> bool { self.calls().iter().any(|(m, _)| m == what) }
+    fn cmd(&self, c: Cmd) { if let Some(tx) = &*self.cmd.lock().unwrap() { let _ = tx.send(c); } }
+    pub fn send(&self, p: Pkt) { self.cmd(Cmd::Send(p)); }
+    /// a tick: the view as given; its check sum (when the view asks for one: Some) counted by the mock's mirror
+    pub fn tick(&self, view: View) { self.cmd(Cmd::Tick(view)); }
+    /// an event of an object: its class's event by name
+    pub fn event(&self, obj: u32, class: &str, name: &str, data: Val) {
+        let c = CLASSES.iter().find(|c| c.0 == class).expect("a class");
+        let event = c.2.iter().position(|e| *e == name).expect("an event") as u32;
+        self.send(Pkt::Event { id: obj, event, data });
+    }
+    pub fn close(&self, code: u16, reason: &str) { self.cmd(Cmd::Close(code, reason.into())); }
+}
+
+fn class_id(name: &str) -> u32 { CLASSES.iter().position(|c| c.0 == name).unwrap() as u32 }
+fn add(id: u32, class: &str, state: Val) -> Pkt { Pkt::Add { id, class: class_id(class), state } }
+fn ok(call: u32, value: Val) -> Pkt { Pkt::Result { call, ok: true, value } }
+fn no(call: u32, code: &str, key: &str, message: &str) -> Pkt { Pkt::Result { call, ok: false, value: j!({ "code": code, "key": key, "args": {}, "message": message }) } }
+
+async fn serve(stream: tokio::net::TcpStream, mut rx: mpsc::UnboundedReceiver<Cmd>, calls: Arc<Mutex<Vec<(String, Val)>>>, queries: Arc<Mutex<Vec<String>>>) {
+    let mut query = String::new();
+    let Ok(ws) = tokio_tungstenite::accept_hdr_async(stream, |req: &Request, res: Response| {
+        query = req.uri().query().unwrap_or("").to_string();
+        Ok(res)
+    })
+    .await
+    else {
+        return;
+    };
+    queries.lock().unwrap().push(query.clone());
+    let (mut sink, mut stream) = ws.split();
+    let send = |p: &Pkt| Message::Binary(Bytes::from(p.encode()));
+    let v = version_asked(Some(&query));
+    if v != PROTOCOL_VERSION {
+        let _ = sink.send(Message::Close(Some(CloseFrame { code: CloseCode::from(CLOSE_VERSION), reason: version_refusal(v).into() }))).await;
+        return;
+    }
+    let schema: Vec<ClassSchema> = CLASSES.iter().map(|(n, r, e)| ClassSchema { name: n.to_string(), rpc: r.iter().map(|x| x.to_string()).collect(), events: e.iter().map(|x| x.to_string()).collect() }).collect();
+    let info = j!({ "version": PROTOCOL_VERSION, "tick": 1, "time": 0, "google": Val::Null, "langs": ["ru", "en"], "lang": "ru", "content": content() });
+    let mut out = vec![send(&Pkt::Hello { schema, info }), send(&add(LOBBY, "Lobby", Val::map()))];
+    // the mock's own mirror: the check sums a server would send
+    let r = rules();
+    let mut mirror = Mirror::new(Rules::from_setting(|k| r.get(k).and_then(Val::as_f64)));
+    let list: Vec<_> = celestials().as_list().unwrap().iter().map(|c| {
+        let p = c.get("pos").unwrap().as_list().unwrap();
+        (c.get("id").unwrap().as_int().unwrap() as u32, Target { pos: [p[0].as_f64().unwrap(), p[1].as_f64().unwrap(), p[2].as_f64().unwrap()], radius: c.get("radius").unwrap().as_f64().unwrap() })
+    }).collect();
+    mirror.set_celestials(list);
+    let mut tick = 0u64;
+    loop {
+        for m in out.drain(..) { if sink.send(m).await.is_err() { return; } }
+        tokio::select! {
+            m = stream.next() => {
+                let Some(Ok(m)) = m else { return };
+                let Message::Binary(b) = m else { continue };
+                let Ok(p) = Pkt::decode(&b) else { return };
+                match p {
+                    Pkt::Ping { n } => out.push(send(&Pkt::Pong { n })),
+                    Pkt::Call { call, id, method, args } => {
+                        let class = match id { LOBBY => "Lobby", ACCOUNT => "Account", PILOT => "Pilot", SHIP => "Ship", MODULE => "Module", CARGO | HANGAR => "Inventory", STATION_OBJ => "Station", _ => "" };
+                        let Some(c) = CLASSES.iter().find(|c| c.0 == class) else { out.push(send(&no(call, "no_object", "net.no_object", "Этого объекта уже нет"))); continue };
+                        let name = c.1.get(method as usize).copied().unwrap_or("?");
+                        calls.lock().unwrap().push((format!("{class}.{name}"), args.clone()));
+                        for p in answer(class, name, call, &args) { out.push(send(&p)); }
+                    }
+                    _ => {}
+                }
+            }
+            c = rx.recv() => match c {
+                Some(Cmd::Send(p)) => out.push(send(&p)),
+                Some(Cmd::Tick(mut view)) => {
+                    tick += 1;
+                    let ask = view.sum.is_some();
+                    view.sum = None;
+                    mirror.apply(tick, &view);
+                    if ask { view.sum = Some(mirror.sum()); }
+                    out.push(send(&Pkt::tick(tick, view)));
+                }
+                Some(Cmd::Close(code, reason)) => {
+                    let _ = sink.send(Message::Close(Some(CloseFrame { code: CloseCode::from(code), reason: reason.into() }))).await;
+                    return;
+                }
+                None => return,
+            }
+        }
+    }
+}
+
+// what the stand-in answers: the account and its pilot on a good key, the pilot's objects on entering, true to orders
+fn answer(class: &str, method: &str, call: u32, args: &Val) -> Vec<Pkt> {
+    let s = |k: &str| args.get(k).and_then(Val::as_str).unwrap_or("").to_string();
+    match (class, method) {
+        ("Lobby", "loginKey") => {
+            if s("key") != KEY { return vec![no(call, "bad_key", "key.bad", "Нет такого ключа API")]; }
+            let pilots = j!([
+                { "id": "p1", "name": "Стриж", "race": "earth", "locked": false },
+                { "id": "p2", "name": "Ворон", "race": "earth", "locked": true }
+            ]);
+            let account = j!({ "id": "a1", "google": Val::Null, "pilots": pilots, "max": 20, "free": 3, "bot": "мой бот" });
+            vec![add(ACCOUNT, "Account", account.clone()), ok(call, j!({ "account": account, "pilot": Val::Null }))]
+        }
+        ("Account", "enter") => {
+            let id = s("pilot");
+            if id != "p1" { return vec![no(call, "pilot_locked", "pilots.locked", "Пилот ждёт подписки")]; }
+            let pilot = j!({ "id": "p1", "name": "Стриж", "race": "earth", "system": { "id": "sys", "name": "Система", "celestials": celestials() },
+                "ship": SHIP, "station": Val::Null, "inSpace": true });
+            let ship = j!({ "id": "s1", "hull": "hull.t", "name": "Таран", "entity": SHIP_ENTITY, "cargo": CARGO, "modules": [MODULE], "targets": [],
+                "stats": { "cargo": 100, "lockTime": 2, "lockRange": 30000, "maxTargets": 2, "maxSpeed": 300 } });
+            let cargo = j!({ "kind": "cargo", "capacity": 100, "items": [{ "id": "i1", "type": "ore.x", "qty": 25 }] });
+            let module = j!({ "type": "mod.drill", "slot": "big", "group": 0, "active": false, "stopping": false, "target": Val::Null, "cycleStart": 0, "cycle": 5 });
+            vec![add(PILOT, "Pilot", pilot), add(SHIP, "Ship", ship), add(CARGO, "Inventory", cargo), add(MODULE, "Module", module), ok(call, j!({ "pilot": { "id": "p1", "name": "Стриж" } }))]
+        }
+        ("Ship", "resync") => vec![ok(call, Val::Bool(true))],
+        ("Ship", _) | ("Module", _) | ("Station", _) => vec![ok(call, Val::Bool(true))],
+        ("Inventory", "move") => vec![ok(call, j!({ "moved": 25 }))],
+        _ => vec![no(call, "no_method", "net.no_method", "Нет такой команды")],
+    }
+}
