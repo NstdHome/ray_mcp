@@ -12,6 +12,9 @@ publish = false
 ray-proto = { path = "../ray-proto" }
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync"] }
-tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake"] }
+# wss:// by rustls on ring with the Mozilla roots — no OpenSSL, the same on every system
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 bytes = "1"

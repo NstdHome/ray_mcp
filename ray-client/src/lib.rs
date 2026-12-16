@@ -430,6 +430,23 @@ pub struct Client {
 
 pub fn secs(s: f64) -> Duration { Duration::from_secs_f64(s) }
 
+// wss://: TLS by rustls (ring) with the Mozilla roots (webpki-roots) — the same on every system, no OpenSSL; one config
+// for all the connections of a program
+fn tls() -> tokio_tungstenite::Connector {
+    static CONFIG: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
+    let config = CONFIG.get_or_init(|| {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        // ring, as the game server's TLS (a second provider in one program makes rustls's ClientConfig::builder() refuse;
+        // aws-lc-rs, with the post-quantum key exchange, wants cmake and NASM to build): rustls 0.23.48 deprecates it for that
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        Arc::new(rustls::ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions().expect("TLS 1.2, 1.3")
+            .with_root_certificates(roots).with_no_client_auth())
+    });
+    tokio_tungstenite::Connector::Rustls(config.clone())
+}
+
 impl Client {
     /// a connection; back when the server's HELLO is here
     pub async fn connect(url: &str) -> Result<Client, CallError> { Client::connect_with(url, Options::default()).await }
@@ -444,7 +461,9 @@ impl Client {
         let offline = |why: String| CallError::own(code::OFFLINE, "net.offline", format!("Нет связи с сервером {url}: {why}"));
         let mut req = url.as_str().into_client_request().map_err(|e| offline(e.to_string()))?;
         if let Some(ip) = &opts.from { req.headers_mut().insert("x-forwarded-for", ip.parse().map_err(|_| offline("bad address".into()))?); }
-        let (ws, _) = tokio::time::timeout(opts.connect_timeout, tokio_tungstenite::connect_async(req)).await.map_err(|_| offline("no answer".into()))?.map_err(|e| offline(e.to_string()))?;
+        let tls = url.starts_with("wss:").then(tls);
+        let (ws, _) = tokio::time::timeout(opts.connect_timeout, tokio_tungstenite::connect_async_tls_with_config(req, None, false, tls))
+            .await.map_err(|_| offline("no answer".into()))?.map_err(|e| offline(e.to_string()))?;
         let (mut sink, mut stream) = ws.split();
         let (out, mut rx) = mpsc::unbounded_channel::<Wire>();
         let state = Arc::new(Mutex::new(State {
