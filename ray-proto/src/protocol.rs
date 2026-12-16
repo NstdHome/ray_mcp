@@ -24,10 +24,11 @@ use serde::ser::SerializeSeq;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 // 2: binary frames (1 was JSON); 3: a ship's working modules in the view (Entity::Ship fx, the part fx) — what every
-// pilot who sees the ship sees it do
-pub const PROTOCOL_VERSION: i64 = 3;
-// A client says its version in the socket's address (/ws?v=3; none — 1, the JSON clients of before). Another version is
-// accepted and closed at once with this code, the reason a message — {"key":"net.version","args":{"server":3,"client":1}}:
+// pilot who sees the ship sees it do; 4: bodies collide (motion.rs collide) — a ship's mass (Entity::Ship), an
+// asteroid's radius as it shrinks while mined (Upd)
+pub const PROTOCOL_VERSION: i64 = 4;
+// A client says its version in the socket's address (/ws?v=4; none — 1, the JSON clients of before). Another version is
+// accepted and closed at once with this code, the reason a message — {"key":"net.version","args":{"server":4,"client":1}}:
 // a client of any age reads a close frame, and the key says what to do (a browser renders it, a bot shows it).
 pub const VERSION_PARAM: &str = "v";
 pub const CLOSE_VERSION: u16 = 4003;
@@ -195,7 +196,7 @@ pub struct ShipFx {
 /// own id: the same ship looks the same every time it is out in space); fx — its modules at work.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Entity {
-    Ship { name: String, hull: String, radius: f64, look: u32, motion: Motion, fx: Vec<Fx> },
+    Ship { name: String, hull: String, radius: f64, mass: f64, look: u32, motion: Motion, fx: Vec<Fx> },
     Rock { id: Id, #[serde(rename = "type")] ty: String, name: String, pos: V3, radius: f64, qty: i64, seed: u32, belt: Id },
 }
 impl Entity {
@@ -207,11 +208,12 @@ impl Entity {
     }
 }
 
-/// An asteroid's ore now.
+/// An asteroid's ore now, and its radius: a rock shrinks as it is mined.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Upd {
     pub id: Id,
     pub qty: i64,
+    pub radius: f64,
 }
 
 /// What changed in what a pilot knows, a tick (mirror.rs applies it in this order).
@@ -369,7 +371,7 @@ mod tests {
         // a ship's modules at work: the part fx goes and comes (and a ship told with its own)
         let fx = vec![Fx { ty: "mod.drill".into(), target: Some(2001), start: 12.5, cycle: 60.0 }, Fx { ty: "mod.afterburner".into(), target: None, start: 3.0, cycle: 10.0 }];
         let motion = Motion { id: 1001, pos: [1.0, 2.0, 3.0], vel: [0.0; 3], vmax: 200.0, tau: 2.0, nav: Nav::default() };
-        let v = View { add: vec![Entity::Ship { name: "a".into(), hull: "h".into(), radius: 40.0, look: 1, motion, fx: fx.clone() }], fx: vec![ShipFx { id: 1002, fx: vec![] }, ShipFx { id: 1003, fx }], ..Default::default() };
+        let v = View { add: vec![Entity::Ship { name: "a".into(), hull: "h".into(), radius: 40.0, mass: 1.3e6, look: 1, motion, fx: fx.clone() }], fx: vec![ShipFx { id: 1002, fx: vec![] }, ShipFx { id: 1003, fx }], ..Default::default() };
         match Pkt::decode(&tick_bytes(6, &v)).unwrap() {
             Pkt::Tick { view, .. } => assert_eq!(view, v),
             p => panic!("{p:?}"),

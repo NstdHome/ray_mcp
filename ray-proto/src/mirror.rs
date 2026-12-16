@@ -13,13 +13,16 @@
 //   remove — no longer known at the tick's end (docked, mined out, out of sight)
 //   add    — newly known, as they are at the tick's end
 //   key    — ships told anew as they are at the tick's end (their flight leaned on something this pilot did not know)
-//   upd    — asteroids' ore
+//   upd    — asteroids' ore and radius (a rock shrinks as it is mined)
 //   sum    — now and then: XOR of motion_hash over every ship known, to check the client still flies as the server does
 //   fx     — ships' modules at work, told anew when they change (a ship added comes with its own): every pilot who
 //            sees a ship sees its drills on their asteroids, not only its own pilot
 // What the pilot knows is what its ship sees (within GRID) and what those ships fly by (their orders' targets): a ship
 // beyond GRID that a seen one orbits is known too, marked far, flown but not shown.
-use crate::motion::{craft_hash, dist, fly_substep, Craft, HasCraft, Id, Rules, Target, V3, STEP, SUBSTEPS, TICK};
+//
+// The bodies a ship bumps into besides ships (motion.rs Solid) are the asteroids known and the celestials with a radius:
+// as the server, the client flies a tick by the asteroids as the last tick left them.
+use crate::motion::{craft_hash, dist, fly_substep, Craft, HasCraft, Id, Rules, Solid, Target, V3, STEP, SUBSTEPS, TICK};
 use crate::protocol::{time_of, Entity, Fx, Motion, Turn, View};
 use std::collections::{BTreeMap, HashMap};
 
@@ -51,8 +54,8 @@ pub struct MRock {
     pub far: bool,
 }
 
-pub fn craft_of(m: &Motion, radius: f64) -> Craft {
-    Craft { id: m.id, pos: m.pos, vel: m.vel, radius, vmax: m.vmax, tau: m.tau, nav: m.nav.clone() }
+pub fn craft_of(m: &Motion, radius: f64, mass: f64) -> Craft {
+    Craft { id: m.id, pos: m.pos, vel: m.vel, radius, mass, vmax: m.vmax, tau: m.tau, nav: m.nav.clone() }
 }
 
 #[derive(Clone, Debug)]
@@ -69,19 +72,29 @@ pub struct Mirror {
     pub lost: bool,
     /// the own ship's id: what is farther than GRID from it is far
     pub me: Option<Id>,
+    /// the bodies besides ships: the asteroids and the celestials with a radius, as the last tick left them
+    pub solids: Vec<Solid>,
 }
 
 impl Mirror {
     pub fn new(rules: Rules) -> Mirror {
-        Mirror { rules, ships: Vec::new(), index: HashMap::new(), rocks: BTreeMap::new(), celestials: HashMap::new(), tick: 0, time: 0.0, ready: false, lost: false, me: None }
+        Mirror { rules, ships: Vec::new(), index: HashMap::new(), rocks: BTreeMap::new(), celestials: HashMap::new(), tick: 0, time: 0.0, ready: false, lost: false, me: None, solids: Vec::new() }
     }
     /// the system's celestials: what ships fly by besides ships and asteroids
-    pub fn set_celestials(&mut self, list: impl IntoIterator<Item = (Id, Target)>) { self.celestials = list.into_iter().collect(); }
+    pub fn set_celestials(&mut self, list: impl IntoIterator<Item = (Id, Target)>) {
+        self.celestials = list.into_iter().collect();
+        self.solids = self.solids_now();
+    }
     pub fn clear(&mut self) {
         self.ships.clear();
         self.index.clear();
         self.rocks.clear();
         self.ready = false;
+        self.solids = self.solids_now();
+    }
+    fn solids_now(&self) -> Vec<Solid> {
+        let rocks = self.rocks.values().map(|r| Solid { id: r.id, pos: r.pos, radius: r.radius });
+        rocks.chain(self.celestials.iter().filter(|(_, t)| t.radius > 0.0).map(|(&id, t)| Solid { id, pos: t.pos, radius: t.radius })).collect()
     }
     pub fn ship(&self, id: Id) -> Option<&MShip> { self.index.get(&id).map(|&i| &self.ships[i]) }
     pub fn ship_mut(&mut self, id: Id) -> Option<&mut MShip> { self.index.get(&id).map(|&i| &mut self.ships[i]) }
@@ -107,9 +120,9 @@ impl Mirror {
     fn put(&mut self, e: &Entity) {
         self.delete(e.id());
         match e {
-            Entity::Ship { name, hull, radius, look, motion, fx } => {
+            Entity::Ship { name, hull, radius, mass, look, motion, fx } => {
                 self.index.insert(motion.id, self.ships.len());
-                self.ships.push(MShip { craft: craft_of(motion, *radius), name: name.clone(), hull: hull.clone(), look: *look, far: false, fx: fx.clone() });
+                self.ships.push(MShip { craft: craft_of(motion, *radius, *mass), name: name.clone(), hull: hull.clone(), look: *look, far: false, fx: fx.clone() });
             }
             Entity::Rock { id, ty, name, pos, radius, qty, seed, belt } => {
                 self.rocks.insert(*id, MRock { id: *id, ty: ty.clone(), name: name.clone(), pos: *pos, radius: *radius, qty: *qty, seed: *seed, belt: *belt, far: false });
@@ -143,7 +156,13 @@ impl Mirror {
                 c.nav = k.nav.clone();
             }
         }
-        for u in &view.upd { if let Some(r) = self.rocks.get_mut(&u.id) { r.qty = u.qty; } }
+        for u in &view.upd {
+            if let Some(r) = self.rocks.get_mut(&u.id) {
+                r.qty = u.qty;
+                r.radius = u.radius;
+            }
+        }
+        if !view.remove.is_empty() || !view.add.is_empty() || !view.upd.is_empty() || view.reset { self.solids = self.solids_now(); }
         for f in &view.fx { if let Some(s) = self.ship_mut(f.id) { s.fx = f.fx.clone(); } }
         self.tick = tick;
         self.time = time;
@@ -173,7 +192,7 @@ impl Mirror {
             turn(self, i);
             let (rocks, cel) = (&self.rocks, &self.celestials);
             let other = |id: Id| rocks.get(&id).map(|r| Target { pos: r.pos, radius: r.radius }).or_else(|| cel.get(&id).copied());
-            fly_substep(&mut self.ships, &self.index, t0 + i as f64 * STEP, &self.rules, &other);
+            fly_substep(&mut self.ships, &self.index, t0 + i as f64 * STEP, &self.rules, &other, &self.solids);
         }
         turn(self, SUBSTEPS);
     }

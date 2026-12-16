@@ -246,6 +246,11 @@ impl State {
         a.sort_by(|x, y| self.distance_to(x).total_cmp(&self.distance_to(y)));
         a
     }
+    /// the asteroids other ships work at now (a module of theirs at work aimed at one: a drill) — what a miner leaves to them
+    pub fn drilled_by_others(&self) -> std::collections::HashSet<Id> {
+        let (m, me) = (&self.mirror, self.me());
+        m.ships.iter().filter(|s| Some(s.craft.id) != me).flat_map(|s| s.fx.iter().filter_map(|f| f.target)).filter(|t| m.rocks.contains_key(t)).collect()
+    }
     /// where distances are measured from: the own ship, and docked — the station
     pub fn origin(&self) -> Option<(V3, f64)> {
         if let Some(s) = self.me().and_then(|m| self.mirror.ship(m)) { return Some((s.craft.pos, s.craft.radius)); }

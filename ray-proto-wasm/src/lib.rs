@@ -143,7 +143,7 @@ mod tests {
         let mut a = Mirror(Inner::new(rules_of(rules).unwrap()));
         let mut b = Inner::new(rules_of(rules).unwrap());
         let motion = Motion { id: 7, pos: [0.0; 3], vel: [0.0; 3], vmax: 300.0, tau: 3.0, nav: Nav::default() };
-        let add = View { reset: true, add: vec![Entity::Ship { name: "x".into(), hull: "h".into(), radius: 40.0, look: 1, motion, fx: vec![] }], ..Default::default() };
+        let add = View { reset: true, add: vec![Entity::Ship { name: "x".into(), hull: "h".into(), radius: 40.0, mass: 1.3e6, look: 1, motion, fx: vec![] }], ..Default::default() };
         b.apply(1, &add);
         assert_eq!(a.apply_frame(&Pkt::tick(1, add).encode()), Some(true));
         let go = View { mv: vec![Turn { id: 7, at: 0, nav: Some(Nav { point: Some([1e4, 0.0, 0.0]), ..Nav::new(Mode::Goto) }), vmax: None, tau: None }], ..Default::default() };

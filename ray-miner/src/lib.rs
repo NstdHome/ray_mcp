@@ -1,6 +1,7 @@
-// The miner: an example bot for «Луч» on ray-client alone. Undock, warp to a belt, fly up to the nearest asteroid, lock
-// it, switch every drill on; the cargo nearly full — home to the station, the ore into its hangar; and again. Every step
-// is logged in Russian. Its own connection; a connection lost — connects anew with a growing pause (1 → 30 s); the pilot
+// The miner: an example bot for «Луч» on ray-client alone. Undock, warp to a belt, take the nearest asteroid nobody
+// drills (another ship's drill on it, or a miner of the same fleet that took it — Claims), keep at 0.7 of the drill's range
+// from it (not up close: the bodies collide), lock it, switch every drill on; the cargo nearly full — home to the station,
+// the ore into its hangar; and again. Every rock in sight taken — another belt. Every step is logged in Russian. Its own connection; a connection lost — connects anew with a growing pause (1 → 30 s); the pilot
 // waits for it in the game 2 minutes.
 //
 //   let mut m = Miner::new(MinerOptions { url, key, pilot: Some("Стриж-137".into()), ..Default::default() });
@@ -9,8 +10,9 @@
 use ray_client::protocol::err;
 use ray_client::{code, secs, val, CallError, Client, Options, State, Thing};
 use ray_proto::Val;
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
@@ -29,10 +31,42 @@ pub struct MinerOptions {
     /// out after so long (None — no end)
     pub max: Option<Duration>,
     pub lang: Option<String>,
+    /// where it keeps from the rock it drills: this share of the drill's range, 0.2…0.9 (the surfaces' distance)
+    pub keep: f64,
+    /// the rocks taken: one set for every miner of a fleet (a clone of it in each one's options); a miner alone — its own
+    pub claims: Claims,
 }
 impl Default for MinerOptions {
-    fn default() -> MinerOptions { MinerOptions { url: "ws://127.0.0.1:8771/ws".into(), key: String::new(), pilot: None, belt: None, full: 0.95, once: false, max: None, lang: None } }
+    fn default() -> MinerOptions { MinerOptions { url: "ws://127.0.0.1:8771/ws".into(), key: String::new(), pilot: None, belt: None, full: 0.95, once: false, max: None, lang: None, keep: KEEP, claims: Claims::default() } }
 }
+
+/// the share of the drill's range a miner keeps from its rock
+pub const KEEP: f64 = 0.7;
+
+/// The rocks the miners of one fleet took: a rock taken is no other's choice till it is let go (the drilling over, the
+/// miner home or stopped). Clones share the set.
+#[derive(Clone, Debug, Default)]
+pub struct Claims(Arc<Mutex<HashMap<u32, u64>>>);
+impl Claims {
+    /// take a rock for a miner: false — another one's
+    pub fn take(&self, rock: u32, miner: u64) -> bool { *self.0.lock().unwrap().entry(rock).or_insert(miner) == miner }
+    pub fn release(&self, rock: u32, miner: u64) {
+        let mut m = self.0.lock().unwrap();
+        if m.get(&rock) == Some(&miner) { m.remove(&rock); }
+    }
+    /// the rocks the other miners took
+    pub fn others(&self, miner: u64) -> HashSet<u32> { self.0.lock().unwrap().iter().filter(|(_, &m)| m != miner).map(|(&r, _)| r).collect() }
+}
+// a rock taken while the miner is at it: let go however mine_rock ends (done, an error, the miner stopped)
+struct Taken {
+    claims: Claims,
+    rock: u32,
+    miner: u64,
+}
+impl Drop for Taken {
+    fn drop(&mut self) { self.claims.release(self.rock, self.miner); }
+}
+static MINERS: AtomicU64 = AtomicU64::new(1);
 
 /// What the miner did.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -86,15 +120,21 @@ pub struct Miner {
     // the game's notices logged so far
     seen: u64,
     stop: Arc<watch::Sender<bool>>,
+    // this miner among the ones that share Claims
+    n: u64,
 }
 
 impl Miner {
     pub fn new(o: MinerOptions) -> Miner {
         let deadline = o.max.map(|d| Instant::now() + d);
-        Miner { o: MinerOptions { full: o.full.clamp(0.05, 1.0), ..o }, summary: Summary::default(), log: Box::new(|m| println!("{} {m}", now_s())), deadline, empty_belts: HashSet::new(), home: None, seen: 0, stop: Arc::new(watch::channel(false).0) }
+        let o = MinerOptions { full: o.full.clamp(0.05, 1.0), keep: o.keep.clamp(0.2, 0.9), ..o };
+        let n = MINERS.fetch_add(1, Ordering::Relaxed);
+        Miner { o, summary: Summary::default(), log: Box::new(|m| println!("{} {m}", now_s())), deadline, empty_belts: HashSet::new(), home: None, seen: 0, stop: Arc::new(watch::channel(false).0), n }
     }
     /// a handle to stop it from outside, taken before run()
     pub fn stopper(&self) -> Stopper { Stopper(self.stop.clone()) }
+    /// this miner among the ones that share Claims
+    pub fn id(&self) -> u64 { self.n }
     fn stopped(&self) -> bool { *self.stop.borrow() }
     // a pause that a stop cuts short: false — stopped
     async fn pause(&self, d: Duration) -> bool {
@@ -139,6 +179,17 @@ impl Miner {
         Ok(fresh.remove(0))
     }
 
+    /// The rock to drill: the nearest with ore that no other ship drills and no other miner of the fleet took. None and
+    /// how many rocks with ore are in sight (all of them taken — another belt).
+    pub fn choose_rock(&self, s: &State) -> (Option<Thing>, usize) {
+        let (drilled, taken) = (s.drilled_by_others(), self.o.claims.others(self.n));
+        let ore: Vec<Thing> = s.asteroids().into_iter().filter(|a| a.qty > 0).collect();
+        let n = ore.len();
+        (ore.into_iter().find(|a| !drilled.contains(&a.id) && !taken.contains(&a.id)), n)
+    }
+    // the belt the ship is at: the nearest
+    fn belt_here(s: &State) -> Option<Thing> { s.things().into_iter().filter(|t| t.kind == "belt").min_by(|a, b| s.distance_to(a).total_cmp(&s.distance_to(b))) }
+
     async fn warp_to_belt(&mut self, c: &Client) -> Result<(), Stop> {
         let (belt, d) = { let s = c.state(); let b = self.choose_belt(&s)?; let d = s.distance_to(&b); (b, d) };
         self.say(format!("Варп к поясу «{}» ({}), до него {:.0} км", belt.name, belt.key, d / 1000.0));
@@ -165,23 +216,26 @@ impl Miner {
             let s = c.state();
             let drills = s.drills();
             if drills.is_empty() { return Err(CallError::own(err::NO_ITEM, "", "На корабле нет буров — поставьте бур на станции").into()); }
-            let range = drills.iter().filter_map(|m| s.type_of(m.str("type")).and_then(|t| t.get("range")).and_then(Val::as_f64)).fold(10_000f64, f64::min);
+            // (the shortest drill's; none known — 10 km)
+            let range = drills.iter().filter_map(|m| s.type_of(m.str("type")).and_then(|t| t.get("range")).and_then(Val::as_f64)).reduce(f64::min).unwrap_or(10_000.0);
             (range, s.distance_to(&rock), Miner::warp_min(&s))
         };
-        let want = range * 0.8;
+        let (want, keep) = (range * 0.8, range * self.o.keep);
+        let _taken = Taken { claims: self.o.claims.clone(), rock: rock.id, miner: self.n };
         self.say(format!("Цель: астероид «{}» {} — {} ед. руды, {:.1} км", rock.name, rock.id, rock.qty, d / 1000.0));
         let key = rock.key.clone();
         let dist = move |s: &State| s.thing(&key).map(|t| s.distance_to(&t));
         if d > warp_min {
             self.say("Далеко — варп к астероиду");
-            c.call("Ship", "warpTo", val!({ "target": rock.id, "distance": want.min(5000.0) })).await?;
+            c.call("Ship", "warpTo", val!({ "target": rock.id, "distance": keep })).await?;
             self.wait(c, State::warping, secs(60.0)).await?;
             self.wait(c, |s| s.me().is_some() && !s.warping(), secs(300.0)).await?;
         }
+        // kept at its distance from the rock (closer — backs off): not up close, the bodies collide
         let d = dist(&c.state()).unwrap_or(f64::INFINITY);
+        self.say(format!("Держусь в {:.1} км от камня (бур берёт {:.1} км), сейчас {:.1} км", keep / 1000.0, range / 1000.0, d / 1000.0));
+        c.call("Ship", "keepAtRange", val!({ "target": rock.id, "range": keep.round() })).await?;
         if d > want {
-            self.say(format!("Сближаюсь: буру нужно {:.1} км, до камня {:.1} км", range / 1000.0, d / 1000.0));
-            c.call("Ship", "approach", val!({ "target": rock.id })).await?;
             let d2 = dist.clone();
             self.wait(c, move |s| d2(s).is_none_or(|d| d <= want), secs(120.0)).await?;
             if dist(&c.state()).is_none() { self.say("Астероид пропал из обзора"); return Ok(()); }
@@ -272,17 +326,27 @@ impl Miner {
                 self.say("В космосе");
                 continue;
             }
-            self.wait(c, |s| s.me().is_some(), secs(15.0)).await?;
+            // (the ship in what the pilot knows: the view came — the rocks around it too)
+            self.wait(c, State::in_space, secs(15.0)).await?;
             if c.state().warping() {
                 self.say("Корабль в варпе — жду выхода");
                 self.wait(c, |s| s.me().is_some() && !s.warping(), secs(300.0)).await?;
                 continue;
             }
             if c.state().cargo_fill() >= self.o.full { self.go_home(c, home).await?; continue; }
-            let rock = c.state().asteroids().into_iter().find(|a| a.qty > 0);
+            let (rock, n) = self.choose_rock(&c.state());
             match rock {
-                None => self.warp_to_belt(c).await?,
-                Some(r) => self.mine_rock(c, r).await?,
+                Some(r) if self.o.claims.take(r.id, self.n) => self.mine_rock(c, r).await?,
+                // (taken by another miner of the fleet between the look and the take: look again)
+                Some(_) => {}
+                None => {
+                    if n > 0 {
+                        let here = Miner::belt_here(&c.state());
+                        self.say(format!("Все камни в обзоре заняты ({n} шт.) — беру другой пояс"));
+                        if let Some(b) = here { self.empty_belts.insert(b.key); }
+                    }
+                    self.warp_to_belt(c).await?
+                }
             }
         }
     }

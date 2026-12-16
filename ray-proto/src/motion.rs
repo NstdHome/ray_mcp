@@ -11,6 +11,13 @@
 //
 // The model follows EVE: speed follows the ordered velocity exponentially with time constant tau
 // (v(t) = vd + (v0 - vd)·e^(-t/τ)); within one step vd is constant, so the step is integrated exactly.
+//
+// Bodies take room (collide): a ship is a sphere of its radius and mass, an asteroid, a station, a planet, the star — a
+// sphere nothing moves (Solid). After every substep's move the spheres that overlap are parted: their speeds towards each
+// other turn back (BOUNCE of it, shared by mass — a light ship bounces off a heavy one), and PUSH of the overlap is undone
+// (two ships put on one point — undocked together — come apart over a few substeps instead of jumping). A ship in warp
+// flies through everything. The pairs are parted in the order of their ids, so it is the same to the bit on every side,
+// whatever the order of the ships.
 use crate::detmath::{self, exp, hypot3, log, max, min};
 use serde::de::{self, SeqAccess, Visitor};
 use serde::ser::SerializeTuple;
@@ -25,6 +32,10 @@ pub const TICK: f64 = 1.0; // world seconds per tick: commands, module cycles an
 pub const SUBSTEPS: usize = 10; // physics steps inside a tick
 pub const STEP: f64 = TICK / SUBSTEPS as f64;
 pub const AU: f64 = 149597870700.0;
+pub const BOUNCE: f64 = 0.5; // two bodies that touch part with this share of the speed they met at
+pub const PUSH: f64 = 0.3; // the share of an overlap undone a pass, PASSES passes a substep…
+pub const PASSES: usize = 3;
+pub const PUSH_MAX: f64 = 100.0; // …but no more than this a substep, m (a ship deep in a rock grown back comes out in a second)
 
 /// The rules of flight: content (the setting "rules", content.rs), in use on both sides.
 #[derive(Clone, Debug, PartialEq)]
@@ -236,13 +247,15 @@ impl<'de> Deserialize<'de> for Nav {
     }
 }
 
-/// A ship as the flight sees it: the same on the server and in every client's mirror.
+/// A ship as the flight sees it: the same on the server and in every client's mirror. Its mass (kg) is what a bump
+/// shares by.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Craft {
     pub id: Id,
     pub pos: V3,
     pub vel: V3,
     pub radius: f64,
+    pub mass: f64,
     pub vmax: f64,
     pub tau: f64,
     pub nav: Nav,
@@ -412,11 +425,29 @@ pub fn step_alone(s: &mut Craft, dt: f64, now: f64, rules: &Rules, resolve: &dyn
     step_ship(s, dt, now, vd)
 }
 
+/// What a ship does not fly through and does not move: an asteroid, a station, a planet, the star (a celestial without
+/// a radius — a belt's warp-in point — is no body).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Solid {
+    pub id: Id,
+    pub pos: V3,
+    pub radius: f64,
+}
+
+/// What a substep did besides moving the ships: the ships whose warp landed (their places in `ships`), and the touches
+/// (the two ids, the smaller first; a ship's with a ship or a solid) — a client that did not know one of the two flew
+/// the other otherwise, and the server tells it that ship anew.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Flown {
+    pub ended: Vec<usize>,
+    pub touches: Vec<(Id, Id)>,
+}
+
 // One substep of the flight of many ships, from world time t: every ship's ordered velocity from where they all are
-// at t, then every ship moves STEP. The same on the server and on every client, whatever the order of `ships`. index —
-// a ship's place in `ships` by its id; other — what is not a ship (asteroids, celestials). Returns the ships whose warp
-// landed.
-pub fn fly_substep<S: HasCraft>(ships: &mut [S], index: &HashMap<Id, usize>, t: f64, rules: &Rules, other: &dyn Fn(Id) -> Option<Target>) -> Vec<usize> {
+// at t, then every ship moves STEP, then the bodies that overlap are parted (collide). The same on the server and on
+// every client, whatever the order of `ships`. index — a ship's place in `ships` by its id; other — what is not a ship
+// (asteroids, celestials); solids — the bodies among them.
+pub fn fly_substep<S: HasCraft>(ships: &mut [S], index: &HashMap<Id, usize>, t: f64, rules: &Rules, other: &dyn Fn(Id) -> Option<Target>, solids: &[Solid]) -> Flown {
     let vds: Vec<V3> = {
         let ships = &*ships;
         let resolve = |id: Id| match index.get(&id) {
@@ -429,7 +460,105 @@ pub fn fly_substep<S: HasCraft>(ships: &mut [S], index: &HashMap<Id, usize>, t: 
     for (i, s) in ships.iter_mut().enumerate() {
         if step_ship(s.craft_mut(), STEP, t, vds[i]) { ended.push(i); }
     }
-    ended
+    let touches = collide(ships, solids);
+    Flown { ended, touches }
+}
+
+// a body in the sweep: a ship (its place in `ships`) or a solid (its place in `solids`)
+#[derive(Clone, Copy)]
+enum Body {
+    Ship(usize),
+    Solid(usize),
+}
+
+// The bodies that overlap, parted. Which ones overlap: a sweep along x (the bodies by where they begin on it; two can
+// touch only if their spans on x meet), then the distance — all from where the substep's move left them. Then the pairs
+// are parted one by one in the order of their ids, each from where the pairs before it left the two (a stack of ships
+// comes apart in a few substeps) — the same to the bit whatever the order of `ships` and `solids`. Returns the touches,
+// in that order.
+pub fn collide<S: HasCraft>(ships: &mut [S], solids: &[Solid]) -> Vec<(Id, Id)> {
+    struct Span {
+        lo: f64,
+        hi: f64,
+        id: Id,
+        b: Body,
+    }
+    let mut spans: Vec<Span> = Vec::with_capacity(ships.len() + solids.len());
+    for (i, s) in ships.iter().enumerate() {
+        let c = s.craft();
+        if c.nav.mode == Mode::Warp { continue; }
+        spans.push(Span { lo: c.pos[0] - c.radius, hi: c.pos[0] + c.radius, id: c.id, b: Body::Ship(i) });
+    }
+    if spans.is_empty() { return Vec::new(); }
+    for (k, s) in solids.iter().enumerate() { spans.push(Span { lo: s.pos[0] - s.radius, hi: s.pos[0] + s.radius, id: s.id, b: Body::Solid(k) }); }
+    spans.sort_by(|a, b| a.lo.total_cmp(&b.lo).then(a.id.cmp(&b.id)));
+    let body = |b: Body| body_of(ships, solids, b);
+    let mut pairs: Vec<(Id, Id, Body, Body)> = Vec::new();
+    let mut open: Vec<usize> = Vec::new();
+    for (k, s) in spans.iter().enumerate() {
+        open.retain(|&o| spans[o].hi >= s.lo);
+        for &o in &open {
+            let a = &spans[o];
+            if matches!((a.b, s.b), (Body::Solid(_), Body::Solid(_))) { continue; }
+            let (pa, ra, ..) = body(a.b);
+            let (pb, rb, ..) = body(s.b);
+            if dist(pa, pb) < ra + rb { pairs.push(if a.id < s.id { (a.id, s.id, a.b, s.b) } else { (s.id, a.id, s.b, a.b) }); }
+        }
+        open.push(k);
+    }
+    if pairs.is_empty() { return Vec::new(); }
+    pairs.sort_by_key(|p| (p.0, p.1));
+    // pair by pair in the order of the ids, each from where the pairs before it left the two; PASSES times over (a ship
+    // pushed out of one overlap into another is pushed again)
+    for _ in 0..PASSES {
+        part(ships, solids, &pairs);
+    }
+    pairs.into_iter().map(|(a, b, ..)| (a, b)).collect()
+}
+
+fn part<S: HasCraft>(ships: &mut [S], solids: &[Solid], pairs: &[(Id, Id, Body, Body)]) {
+    for &(ida, idb, a, b) in pairs {
+        let (pa, ra, va, wa) = body_of(ships, solids, a);
+        let (pb, rb, vb, wb) = body_of(ships, solids, b);
+        let w = wa + wb;
+        if w <= 0.0 { continue; }
+        let rel = sub(pb, pa);
+        let d = len(rel);
+        let n = if d > 1e-9 { scale(rel, 1.0 / d) } else { apart(ida, idb) };
+        let vn = dot(sub(vb, va), n);
+        let j = if vn < 0.0 { -(1.0 + BOUNCE) * vn / w } else { 0.0 };
+        let c = max(0.0, min(PUSH * (ra + rb - d), PUSH_MAX / PASSES as f64)) / w;
+        if c <= 0.0 && j == 0.0 { continue; }
+        if let Body::Ship(i) = a {
+            let s = ships[i].craft_mut();
+            s.vel = sub(s.vel, scale(n, j * wa));
+            s.pos = sub(s.pos, scale(n, c * wa));
+        }
+        if let Body::Ship(i) = b {
+            let s = ships[i].craft_mut();
+            s.vel = add(s.vel, scale(n, j * wb));
+            s.pos = add(s.pos, scale(n, c * wb));
+        }
+    }
+}
+
+// (place, radius, velocity, inverse mass) of a body as it is now
+fn body_of<S: HasCraft>(ships: &[S], solids: &[Solid], b: Body) -> (V3, f64, V3, f64) {
+    match b {
+        Body::Ship(i) => {
+            let c = ships[i].craft();
+            (c.pos, c.radius, c.vel, if c.mass > 0.0 { 1.0 / c.mass } else { 0.0 })
+        }
+        Body::Solid(k) => (solids[k].pos, solids[k].radius, [0.0; 3], 0.0),
+    }
+}
+
+// Two put on one point part along a direction of their own, by their ids: the twelve corners of an icosahedron, so
+// ships undocked together scatter all round instead of lining up.
+fn apart(a: Id, b: Id) -> V3 {
+    const G: f64 = 1.618033988749895;
+    const DIRS: [V3; 12] = [[0.0, 1.0, G], [0.0, -1.0, G], [0.0, 1.0, -G], [0.0, -1.0, -G], [1.0, G, 0.0], [-1.0, G, 0.0], [1.0, -G, 0.0], [-1.0, -G, 0.0], [G, 0.0, 1.0], [-G, 0.0, 1.0], [G, 0.0, -1.0], [-G, 0.0, -1.0]];
+    norm(DIRS[((a as u64 * 7 + b as u64 * 13) % 12) as usize])
 }
 
 // A ship's place and speed as one 32-bit number (FNV-1a over the id's decimal digits and the bits): the server and a
