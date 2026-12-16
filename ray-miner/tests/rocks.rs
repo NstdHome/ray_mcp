@@ -1,6 +1,7 @@
 // Which rock the miner takes and how it flies up to it, against the stand-in game (ray-client mock.rs): the nearest with
 // ore that no other ship drills and no other miner of its fleet took (one Claims for the fleet); every rock taken — none
-// (another belt). It keeps at 0.7 of the drill's range from the rock (keepAtRange), never flies up close (approach).
+// (another belt); for a mission — only the rocks of its ore, the belts with it. It keeps at 0.7 of the drill's range from
+// the rock (keepAtRange), never flies up close (approach).
 use ray_client::mock::{self, Mock};
 use ray_client::protocol::{Entity, Fx, Motion, View};
 use ray_client::{secs, Client};
@@ -32,21 +33,44 @@ async fn it_takes_the_nearest_rock_nobody_drills_or_took_and_none_when_every_one
     let (a, b) = (Miner::new(opts(&m.url, &fleet)), Miner::new(opts(&m.url, &fleet)));
     let s = c.state();
     assert_eq!(s.drilled_by_others().into_iter().collect::<Vec<_>>(), vec![near]);
-    let (r, n) = a.choose_rock(&s);
+    let (r, n) = a.choose_rock(&s, None);
     assert_eq!((r.map(|r| r.id), n), (Some(next), 3), "the nearest nobody drills; the one mined out is no choice");
     // b took it: a takes the next one; the claims are b's, not a's
     assert!(fleet.take(next, b.id()));
     assert!(!fleet.take(next, a.id()));
-    assert_eq!(a.choose_rock(&s).0.map(|r| r.id), Some(far));
-    assert_eq!(b.choose_rock(&s).0.map(|r| r.id), Some(next), "its own is still its choice");
+    assert_eq!(a.choose_rock(&s, None).0.map(|r| r.id), Some(far));
+    assert_eq!(b.choose_rock(&s, None).0.map(|r| r.id), Some(next), "its own is still its choice");
     // every rock taken: none — another belt
     assert!(fleet.take(far, b.id()));
-    assert_eq!(a.choose_rock(&s), (None, 3));
+    assert_eq!(a.choose_rock(&s, None), (None, 3));
     // let go: a's choice again
     fleet.release(next, a.id());
-    assert!(a.choose_rock(&s).0.is_none(), "only b lets go of b's");
+    assert!(a.choose_rock(&s, None).0.is_none(), "only b lets go of b's");
     fleet.release(next, b.id());
-    assert_eq!(a.choose_rock(&s).0.map(|r| r.id), Some(next));
+    assert_eq!(a.choose_rock(&s, None).0.map(|r| r.id), Some(next));
+}
+
+#[tokio::test]
+async fn for_a_mission_only_the_rocks_of_its_ore_and_the_belts_with_it() {
+    let m = Mock::start().await;
+    let c = Client::connect(&m.url).await.unwrap();
+    c.login_key(mock::KEY, None).await.unwrap();
+    c.enter(None).await.unwrap();
+    // ore Икс at 400 km, ore Игрек nearer, at 390 km
+    let y = Entity::Rock { id: 2005, ty: "ore.y".into(), name: "Игрек".into(), pos: [390000.0, 0.0, 0.0], radius: 200.0, qty: 900, seed: 5, belt: mock::BELT };
+    m.tick(View { reset: true, add: vec![mock::ship_entity(), mock::rock_entity(), y], ..Default::default() });
+    assert!(c.wait(|s| s.in_space() && s.asteroids().len() == 2, secs(5.0)).await);
+    let mut a = Miner::new(opts(&m.url, &Claims::default()));
+    let s = c.state();
+    assert_eq!(a.choose_rock(&s, None).0.map(|r| r.id), Some(2005), "any ore: the nearest");
+    assert_eq!(a.choose_rock(&s, Some("ore.x")), (s.thing(&mock::ROCK.to_string()), 1), "a mission's: its ore only");
+    assert_eq!(a.choose_rock(&s, Some("ore.z")), (None, 0), "none of it here — another belt");
+    // the belts: the agent's one with the ore; an ore no belt has — none (the miner gives the mission up)
+    let goal = |ore: &str| ray_miner::Goal { ore: ore.into(), need: 10, station: "sys.st1".into(), belt: "sys.b1".into() };
+    assert_eq!(a.choose_belt(&s, Some(&goal("ore.x"))).map(|b| b.key).ok(), Some("sys.b1".into()));
+    assert!(a.choose_belt(&s, Some(&goal("ore.y"))).unwrap_err().message.contains("Руды «Руда Игрек» нет ни в одном поясе"));
+    // no mission held — no goal
+    assert_eq!(a.goal(&s, "sys.st1"), None);
 }
 
 #[tokio::test]

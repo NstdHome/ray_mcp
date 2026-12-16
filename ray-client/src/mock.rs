@@ -30,7 +30,7 @@ pub const BELT: u32 = 2;
 const CLASSES: [(&str, &[&str], &[&str]); 7] = [
     ("Lobby", &["loginGoogle", "loginKey", "loginToken", "register", "setLang"], &["kicked"]),
     ("Account", &["createKey", "createPilot", "deletePilot", "dropKey", "enter", "leave", "linkGoogle", "unlinkGoogle"], &["changed"]),
-    ("Pilot", &["cheat", "chooseRace", "rename"], &["acted", "changed", "notice"]),
+    ("Pilot", &["cheat", "chooseRace", "missionDecline", "missionDone", "missionDrop", "missionTake", "rename"], &["acted", "changed", "notice"]),
     ("Ship", &["alignTo", "approach", "dock", "keepAtRange", "lock", "moveTo", "orbit", "resync", "setSpeed", "stop", "unlock", "warpTo"], &["changed"]),
     ("Module", &["activate", "deactivate"], &["changed"]),
     ("Inventory", &["move"], &["changed"]),
@@ -63,18 +63,29 @@ pub struct Mock {
 
 pub fn rules() -> Val { j!({ "id": "rules", "grid": 250000, "warpMin": 150000, "warpAlign": 0.75, "warpCone": 10, "warpExit": 100, "warpBrake": 0.5, "approach": 50 }) }
 
-/// the content a HELLO carries: the rules of flight, an ore, a drill, a hull, a race and its home
+/// the content a HELLO carries: the rules of flight, two ores, a drill, a hull, a race and its home, a belt of ore Икс
 pub fn content() -> Val {
     j!({
         "setting": [rules(), { "id": "start", "system": "sys", "station": "sys.st1" }],
         "type": [
             { "id": "ore.x", "cat": "ore", "name": "Руда Икс", "volume": 1 },
+            { "id": "ore.y", "cat": "ore", "name": "Руда Игрек", "volume": 1 },
             { "id": "mod.drill", "cat": "module", "name": "Бур", "short": "Бур", "volume": 5, "yield": 10, "range": 12000, "cycle": 5 },
             { "id": "hull.t", "cat": "hull", "name": "Таран", "volume": 1000, "cargo": 100 }
         ],
         "race": [{ "id": "earth", "name": "Земляне", "home": "sys.st1", "hull": "hull.t" }],
-        "system": [{ "id": "sys", "name": "Система" }]
+        "system": [{ "id": "sys", "name": "Система" }],
+        "belt": [{ "id": "sys.b1", "name": "Пояс", "system": "sys", "ores": { "ore.x": 1 } }]
     })
+}
+
+/// the clans a HELLO carries: one, its agents at the home station (levels 1–2 offered, 3 not yet)
+pub fn clans() -> Val {
+    j!([{ "id": "earth", "name": "Литейщики", "race": "earth", "station": "sys.st1", "lean": "добыча", "money": ["слиток", "слитка", "слитков", "слитки"], "agents": [
+        { "level": 1, "name": "Мастер", "need": 0, "open": true, "volume": 260, "reward": 100, "min": 15 },
+        { "level": 2, "name": "Плавильщик", "need": 1, "open": true, "volume": 380, "reward": 200, "min": 20 },
+        { "level": 3, "name": "Старшина", "need": 3, "open": false, "volume": 1230, "reward": 450, "min": 30 }
+    ] }])
 }
 
 fn celestials() -> Val {
@@ -148,7 +159,7 @@ async fn serve(stream: tokio::net::TcpStream, mut rx: mpsc::UnboundedReceiver<Cm
         return;
     }
     let schema: Vec<ClassSchema> = CLASSES.iter().map(|(n, r, e)| ClassSchema { name: n.to_string(), rpc: r.iter().map(|x| x.to_string()).collect(), events: e.iter().map(|x| x.to_string()).collect() }).collect();
-    let info = j!({ "version": PROTOCOL_VERSION, "tick": 1, "time": 0, "google": Val::Null, "langs": ["ru", "en"], "lang": "ru", "content": content() });
+    let info = j!({ "version": PROTOCOL_VERSION, "tick": 1, "time": 0, "google": Val::Null, "langs": ["ru", "en"], "lang": "ru", "content": content(), "clans": clans() });
     let mut out = vec![send(&Pkt::Hello { schema, info }), send(&add(LOBBY, "Lobby", Val::map()))];
     // the mock's own mirror: the check sums a server would send
     let r = rules();
@@ -215,7 +226,7 @@ fn answer(class: &str, method: &str, call: u32, args: &Val) -> Vec<Pkt> {
             let id = s("pilot");
             if id != "p1" { return vec![no(call, "pilot_locked", "pilots.locked", "Пилот ждёт подписки")]; }
             let pilot = j!({ "id": "p1", "name": "Стриж", "race": "earth", "system": { "id": "sys", "name": "Система", "celestials": celestials() },
-                "ship": SHIP, "station": Val::Null, "inSpace": true });
+                "ship": SHIP, "station": Val::Null, "inSpace": true, "clans": { "earth": { "rating": 1.5, "jetons": 40, "n": 2, "declined": 0 } }, "mission": Val::Null });
             let ship = j!({ "id": "s1", "hull": "hull.t", "name": "Таран", "entity": SHIP_ENTITY, "cargo": CARGO, "modules": [MODULE], "targets": [],
                 "stats": { "cargo": 100, "lockTime": 2, "lockRange": 30000, "maxTargets": 2, "maxSpeed": 300 } });
             let cargo = j!({ "kind": "cargo", "capacity": 100, "items": [{ "id": "i1", "type": "ore.x", "qty": 25 }] });

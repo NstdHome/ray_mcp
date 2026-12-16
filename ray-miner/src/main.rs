@@ -1,5 +1,5 @@
-// The miner as a program: ray-miner [--once] [--full 0.5] [--keep 0.7] [--max-seconds 600] [--belt yarilo.b1]
-//   (--keep: the share of the drill's range it keeps from the rock)
+// The miner as a program: ray-miner [--once] [--full 0.5] [--keep 0.7] [--max-seconds 600] [--belt yarilo.b1] [--no-missions]
+//   (--keep: the share of the drill's range it keeps from the rock; --no-missions: no agents' missions, any ore, home only)
 //   RAY_URL (ws://127.0.0.1:8771/ws; a site — wss://…/ws), RAY_KEY (Профиль → Ключи API), RAY_PILOT (a name or an id),
 //   RAY_LANG (the game's words: ru, en). The exit code: 0 — done as asked, 1 — refused for good, 2 — no key.
 use ray_miner::{Miner, MinerOptions, KEEP};
@@ -21,6 +21,7 @@ async fn main() {
         lang: env("RAY_LANG"),
         keep: opt("--keep").and_then(|f| f.parse().ok()).unwrap_or(KEEP),
         claims: Default::default(),
+        missions: !args.iter().any(|a| a == "--no-missions"),
     };
     let (code, summary) = Miner::new(o).run().await;
     println!("СВОДКА {summary:?}");

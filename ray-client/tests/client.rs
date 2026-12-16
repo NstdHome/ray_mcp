@@ -75,6 +75,37 @@ async fn it_flies_what_the_pilot_knows_as_the_sender_does_and_asks_anew_when_it_
     assert!(c.wait(|s| s.mirror.ships.is_empty() && s.me().is_none(), secs(5.0)).await);
 }
 
+// The clans came with HELLO: whose agents sit at the home station, which of them gives the pilot a mission (the highest
+// level offered whose rating it has); the pilot's rating, money and mission are its state's; an asteroid says its ore.
+#[tokio::test]
+async fn the_clans_their_agents_and_the_pilots_mission() {
+    let m = Mock::start().await;
+    let c = signed_in(&m).await;
+    c.enter(None).await.unwrap();
+    m.tick(View { reset: true, add: vec![mock::ship_entity(), mock::rock_entity()], ..Default::default() });
+    assert!(c.wait(|s| s.in_space(), secs(5.0)).await);
+    {
+        let s = c.state();
+        let k = s.clan_at("sys.st1").expect("a clan at the home station");
+        assert_eq!((k.id.as_str(), k.agents.len()), ("earth", 3));
+        assert_eq!([1, 3, 11, 22, 100, 101].map(|n| k.money_text(n)), ["1 слиток", "3 слитка", "11 слитков", "22 слитка", "100 слитков", "101 слиток"]);
+        assert!(s.clan_at("sys.b1").is_none());
+        assert_eq!((s.rating("earth"), s.money("earth"), s.rating("water")), (1.5, 40, 0.0));
+        let a = s.agent_for(&k).expect("an agent");
+        assert_eq!((a.level, a.name.as_str(), a.reward), (2, "Плавильщик", 200), "level 3 is not offered yet, level 2 is open at 1.5");
+        assert_eq!(s.mission(), None);
+        assert_eq!(s.belts_with("ore.x"), ["sys.b1"]);
+        assert!(s.belts_with("ore.y").is_empty());
+        assert_eq!(s.thing(&mock::ROCK.to_string()).map(|r| r.ore), Some("ore.x".into()));
+    }
+    m.event(mock::PILOT, "Pilot", "changed", j!({ "mission": { "clan": "earth", "level": 2, "kind": "mine", "ore": "ore.x", "qty": 380, "belt": "sys.b1", "beltName": "Пояс", "reward": 200, "min": 20, "takenAt": 1000, "until": 86401000 } }));
+    assert!(c.wait(|s| s.mission().is_some(), secs(5.0)).await);
+    let mission = c.state().mission().unwrap();
+    assert_eq!((mission.clan.as_str(), mission.ore.as_str(), mission.qty, mission.belt.as_str(), mission.reward), ("earth", "ore.x", 380, "sys.b1", 200));
+    m.event(mock::PILOT, "Pilot", "changed", j!({ "mission": Val::Null }));
+    assert!(c.wait(|s| s.mission().is_none(), secs(5.0)).await, "handed in: none");
+}
+
 #[tokio::test]
 async fn changes_merge_notices_are_heard_and_a_kick_is_kept() {
     let m = Mock::start().await;

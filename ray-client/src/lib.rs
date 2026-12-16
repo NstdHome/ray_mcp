@@ -132,6 +132,61 @@ pub struct Thing {
     pub qty: i64,
     /// a ship's hull
     pub hull: String,
+    /// an asteroid's ore: its type («ore.siderite»)
+    pub ore: String,
+}
+
+/// A clan of the game (HELLO info.clans): its agents sit at its station — a mission is taken and handed in there, the
+/// clan pays in its own money (`money` — its words: one, a few, many, the plural: «слиток», «слитка», «слитков», «слитки»).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Clan {
+    pub id: String,
+    pub name: String,
+    /// the station's key («yarilo.st1»)
+    pub station: String,
+    pub money: Vec<String>,
+    pub agents: Vec<Agent>,
+}
+impl Clan {
+    /// so much of the clan's money in words: 1 слиток, 3 слитка, 100 слитков
+    pub fn money_text(&self, n: i64) -> String {
+        let (a, b) = (n.abs() % 100, n.abs() % 10);
+        let i = if (11..20).contains(&a) { 2 } else if b == 1 { 0 } else if (2..=4).contains(&b) { 1 } else { 2 };
+        format!("{n} {}", self.money.get(i).map(String::as_str).unwrap_or(""))
+    }
+}
+/// A clan's agent: its level, the rating with the clan it gives missions from (need), offered now (open), the m³ of ore
+/// a mining mission asks, what a mission pays.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Agent {
+    pub level: i64,
+    pub name: String,
+    pub need: f64,
+    pub open: bool,
+    pub volume: f64,
+    pub reward: i64,
+}
+/// The pilot's mission (Pilot.mission): so many units of an ore, from the belt named or any, handed in at the clan's
+/// station by `until` (ms since 1970).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Mission {
+    pub clan: String,
+    pub level: i64,
+    pub ore: String,
+    pub qty: i64,
+    /// the belt's key the agent named («yarilo.b1»)
+    pub belt: String,
+    pub reward: i64,
+    pub until: f64,
+}
+impl Mission {
+    /// a mission as the server sends it (Pilot.mission, missionTake's answer); None — none
+    pub fn of(m: &Val) -> Option<Mission> {
+        m.get("clan")?;
+        let s = |f: &str| m.get(f).and_then(Val::as_str).unwrap_or("").to_string();
+        let i = |f: &str| m.get(f).and_then(Val::as_int).unwrap_or(0);
+        Some(Mission { clan: s("clan"), level: i("level"), ore: s("ore"), qty: i("qty"), belt: s("belt"), reward: i("reward"), until: m.get("until").and_then(Val::as_f64).unwrap_or(0.0) })
+    }
 }
 
 /// the distance between surfaces (what the game's ranges are measured by)
@@ -230,12 +285,12 @@ impl State {
     pub fn things(&self) -> Vec<Thing> {
         let m = &self.mirror;
         let mut out: Vec<Thing> = m.ships.iter().filter(|s| !s.far).map(|s| Thing {
-            id: s.craft.id, key: s.craft.id.to_string(), kind: "ship".into(), name: s.name.clone(), pos: s.craft.pos, radius: s.craft.radius, qty: 0, hull: s.hull.clone(),
+            id: s.craft.id, key: s.craft.id.to_string(), kind: "ship".into(), name: s.name.clone(), pos: s.craft.pos, radius: s.craft.radius, qty: 0, hull: s.hull.clone(), ore: String::new(),
         }).collect();
         out.extend(m.rocks.values().filter(|r| !r.far).map(|r| Thing {
-            id: r.id, key: r.id.to_string(), kind: "asteroid".into(), name: r.name.clone(), pos: r.pos, radius: r.radius, qty: r.qty, hull: String::new(),
+            id: r.id, key: r.id.to_string(), kind: "asteroid".into(), name: r.name.clone(), pos: r.pos, radius: r.radius, qty: r.qty, hull: String::new(), ore: r.ty.clone(),
         }));
-        out.extend(self.celestials().into_iter().map(|c| Thing { id: c.id, key: c.key, kind: c.kind, name: c.name, pos: c.pos, radius: c.radius, qty: 0, hull: String::new() }));
+        out.extend(self.celestials().into_iter().map(|c| Thing { id: c.id, key: c.key, kind: c.kind, name: c.name, pos: c.pos, radius: c.radius, qty: 0, hull: String::new(), ore: String::new() }));
         out
     }
     /// a thing by its key: a celestial's («yarilo.b1») or a ship's or an asteroid's number
@@ -288,6 +343,48 @@ impl State {
     pub fn is_locked(&self, id: Id) -> bool { self.targets().iter().any(|&(t, l)| t == id && l) }
     /// the account's pilots (up to 20: 3 free, the rest with a subscription; the ones waiting are locked)
     pub fn pilots(&self) -> Vec<Val> { self.account().and_then(|a| a.get("pilots")).and_then(Val::as_list).map(<[Val]>::to_vec).unwrap_or_default() }
+    /// units of an item's type in an inventory
+    pub fn units(inv: Option<&Obj>, ty: &str) -> i64 { State::items(inv).iter().filter(|(_, t, _)| t == ty).map(|i| i.2).sum() }
+
+    /// the game's clans (HELLO info.clans), each at its station
+    pub fn clans(&self) -> Vec<Clan> {
+        let list = self.info.get("clans").and_then(Val::as_list).unwrap_or(&[]);
+        list.iter().map(|k| {
+            let s = |v: &Val, f: &str| v.get(f).and_then(Val::as_str).unwrap_or("").to_string();
+            let agents = k.get("agents").and_then(Val::as_list).unwrap_or(&[]).iter().map(|a| Agent {
+                level: a.get("level").and_then(Val::as_int).unwrap_or(0),
+                name: s(a, "name"),
+                need: a.get("need").and_then(Val::as_f64).unwrap_or(0.0),
+                open: a.get("open").is_some_and(Val::truthy),
+                volume: a.get("volume").and_then(Val::as_f64).unwrap_or(0.0),
+                reward: a.get("reward").and_then(Val::as_int).unwrap_or(0),
+            }).collect();
+            let money = k.get("money").and_then(Val::as_list).unwrap_or(&[]).iter().filter_map(|w| w.as_str().map(str::to_string)).collect();
+            Clan { id: s(k, "id"), name: s(k, "name"), station: s(k, "station"), money, agents }
+        }).collect()
+    }
+    pub fn clan(&self, id: &str) -> Option<Clan> { self.clans().into_iter().find(|k| k.id == id) }
+    /// the clan whose agents sit at a station (its key)
+    pub fn clan_at(&self, station: &str) -> Option<Clan> { self.clans().into_iter().find(|k| k.station == station) }
+    /// the pilot's rating with a clan, 0…10 (none yet — 0): it opens the agents of the higher levels
+    pub fn rating(&self, clan: &str) -> f64 { self.standing(clan, "rating").and_then(Val::as_f64).unwrap_or(0.0) }
+    /// the clan's money the pilot has
+    pub fn money(&self, clan: &str) -> i64 { self.standing(clan, "jetons").and_then(Val::as_int).unwrap_or(0) }
+    fn standing(&self, clan: &str, f: &str) -> Option<&Val> { self.pilot()?.get("clans")?.get(clan)?.get(f) }
+    /// the agent of a clan the pilot may take a mission from now: the highest level offered whose rating it has
+    pub fn agent_for(&self, clan: &Clan) -> Option<Agent> {
+        let r = self.rating(&clan.id);
+        clan.agents.iter().filter(|a| a.open && r >= a.need - 1e-9).max_by_key(|a| a.level).cloned()
+    }
+    /// the pilot's mission, None — none taken
+    pub fn mission(&self) -> Option<Mission> { self.pilot()?.get("mission").and_then(Mission::of) }
+    /// the station the pilot is docked at: its key («yarilo.st1»)
+    pub fn station_key(&self) -> Option<&str> { self.station().map(|s| s.str("key")).filter(|k| !k.is_empty()) }
+    /// the belts of the content with an ore (their keys): where a mission's ore is mined
+    pub fn belts_with(&self, ore: &str) -> Vec<String> {
+        self.content("belt").iter().filter(|b| b.get("ores").and_then(|o| o.get(ore)).and_then(Val::as_f64).is_some_and(|w| w > 0.0))
+            .filter_map(|b| b.get("id").and_then(Val::as_str).map(str::to_string)).collect()
+    }
 
     fn receive(&mut self, b: &[u8]) {
         self.bytes += b.len() as u64;
