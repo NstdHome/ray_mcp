@@ -25,8 +25,15 @@ fn kind_word(k: &str) -> &str {
         "belt" => "пояс",
         "planet" => "планета",
         "star" => "звезда",
+        "wreck" => "обломки",
         _ => k,
     }
+}
+// a ship's strength in words, when it is not whole: «, щит 40 %, броня 100 %, корпус 100 %»
+fn hp_text(hp: ray_proto::protocol::Hp) -> String {
+    if hp.iter().all(|x| *x >= 1.0) { return String::new(); }
+    let p = |x: f32| (x * 100.0).round() as i64;
+    format!(", щит {} %, броня {} %, корпус {} %", p(hp[0]), p(hp[1]), p(hp[2]))
 }
 
 fn obj(props: Value, required: &[&str]) -> Value {
@@ -180,7 +187,8 @@ impl ShipTools {
     fn describe(s: &State, t: &Thing) -> String {
         match t.kind.as_str() {
             "asteroid" => format!("астероид «{}», {} ед.", t.name, int(t.qty as f64)),
-            "ship" => format!("корабль «{}» пилота {}", s.type_name(&t.hull), t.name),
+            "ship" => format!("корабль «{}» пилота {}{}", s.type_name(&t.hull), t.name, t.hp.map(hp_text).unwrap_or_default()),
+            "wreck" => format!("обломки «{}» пилота {}", s.type_name(&t.hull), t.name),
             k => format!("{} «{}»", kind_word(k), t.name),
         }
     }

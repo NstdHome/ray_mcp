@@ -137,7 +137,7 @@ mod tests {
 
     fn rules() -> Rules { Rules::new(300e3, 2e5, 0.75, 5.0, 100e3, 1.0, 2500.0) }
     fn ship(id: Id, pos: V3, nav: Nav) -> Entity {
-        Entity::Ship { name: format!("s{id}"), hull: "hull.x".into(), radius: 50.0, mass: 1.3e6, look: id, motion: Motion { id, pos, vel: [0.0; 3], vmax: 200.0, tau: 2.0, nav }, fx: vec![] }
+        Entity::Ship { name: format!("s{id}"), hull: "hull.x".into(), radius: 50.0, mass: 1.3e6, look: id, motion: Motion { id, pos, vel: [0.0; 3], vmax: 200.0, tau: 2.0, nav }, fx: vec![], hp: crate::protocol::HP_FULL }
     }
 
     #[test]

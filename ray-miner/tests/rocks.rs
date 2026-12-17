@@ -15,7 +15,7 @@ fn rock(id: u32, x: f64, qty: i64) -> Entity {
 // another ship, its drill on a rock
 fn driller(id: u32, at: u32) -> Entity {
     let motion = Motion { id, pos: [395000.0, 3000.0, 0.0], vel: [0.0; 3], vmax: 300.0, tau: 3.0, nav: Nav::default() };
-    Entity::Ship { name: "Чужой".into(), hull: "hull.t".into(), radius: 50.0, mass: 1.3e6, look: 9, motion, fx: vec![Fx { ty: "mod.drill".into(), target: Some(at), start: 0.0, cycle: 5.0 }] }
+    Entity::Ship { name: "Чужой".into(), hull: "hull.t".into(), radius: 50.0, mass: 1.3e6, look: 9, motion, fx: vec![Fx { ty: "mod.drill".into(), target: Some(at), start: 0.0, cycle: 5.0 }], hp: ray_proto::protocol::HP_FULL }
 }
 fn opts(url: &str, claims: &Claims) -> MinerOptions { MinerOptions { url: url.into(), key: mock::KEY.into(), pilot: Some("Стриж".into()), claims: claims.clone(), ..Default::default() } }
 

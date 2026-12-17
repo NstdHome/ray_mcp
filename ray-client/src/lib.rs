@@ -134,6 +134,8 @@ pub struct Thing {
     pub hull: String,
     /// an asteroid's ore: its type («ore.siderite»)
     pub ore: String,
+    /// a ship's strength: shield, armour, structure, each the share of its whole (none — not a ship)
+    pub hp: Option<ray_proto::protocol::Hp>,
 }
 
 /// A clan of the game (HELLO info.clans): its agents sit at its station — a mission is taken and handed in there, the
@@ -281,16 +283,19 @@ impl State {
         home.and_then(|h| self.celestial(&h)).or_else(|| self.celestials().into_iter().find(|c| c.kind == "station"))
     }
 
-    /// what the pilot knows near it: ships and asteroids within the grid (not the far ones), and the celestials
+    /// what the pilot knows near it: ships, asteroids and wrecks within the grid (not the far ones), and the celestials
     pub fn things(&self) -> Vec<Thing> {
         let m = &self.mirror;
         let mut out: Vec<Thing> = m.ships.iter().filter(|s| !s.far).map(|s| Thing {
-            id: s.craft.id, key: s.craft.id.to_string(), kind: "ship".into(), name: s.name.clone(), pos: s.craft.pos, radius: s.craft.radius, qty: 0, hull: s.hull.clone(), ore: String::new(),
+            id: s.craft.id, key: s.craft.id.to_string(), kind: "ship".into(), name: s.name.clone(), pos: s.craft.pos, radius: s.craft.radius, qty: 0, hull: s.hull.clone(), ore: String::new(), hp: Some(s.hp),
         }).collect();
         out.extend(m.rocks.values().filter(|r| !r.far).map(|r| Thing {
-            id: r.id, key: r.id.to_string(), kind: "asteroid".into(), name: r.name.clone(), pos: r.pos, radius: r.radius, qty: r.qty, hull: String::new(), ore: r.ty.clone(),
+            id: r.id, key: r.id.to_string(), kind: "asteroid".into(), name: r.name.clone(), pos: r.pos, radius: r.radius, qty: r.qty, hull: String::new(), ore: r.ty.clone(), hp: None,
         }));
-        out.extend(self.celestials().into_iter().map(|c| Thing { id: c.id, key: c.key, kind: c.kind, name: c.name, pos: c.pos, radius: c.radius, qty: 0, hull: String::new(), ore: String::new() }));
+        out.extend(m.wrecks.values().filter(|w| !w.far).map(|w| Thing {
+            id: w.id, key: w.id.to_string(), kind: "wreck".into(), name: w.name.clone(), pos: w.pos, radius: w.radius, qty: 0, hull: w.hull.clone(), ore: String::new(), hp: None,
+        }));
+        out.extend(self.celestials().into_iter().map(|c| Thing { id: c.id, key: c.key, kind: c.kind, name: c.name, pos: c.pos, radius: c.radius, qty: 0, hull: String::new(), ore: String::new(), hp: None }));
         out
     }
     /// a thing by its key: a celestial's («yarilo.b1») or a ship's or an asteroid's number

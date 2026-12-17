@@ -108,14 +108,19 @@ impl Mirror {
     pub fn ships(&self) -> String { ships_json(&self.0).to_string() }
     /// the asteroids: [{id, type, name, pos, radius, qty, belt, far}]
     pub fn rocks(&self) -> String { rocks_json(&self.0).to_string() }
+    /// the wrecks known: [{id, name (the lost ship's pilot), hull, pos, radius, far}]
+    pub fn wrecks(&self) -> String { wrecks_json(&self.0).to_string() }
 }
 
 fn ships_json(m: &Inner) -> Value {
     let one = |s: &ray_proto::mirror::MShip| {
         json!({ "id": s.craft.id, "name": s.name, "hull": s.hull, "pos": s.craft.pos, "vel": s.craft.vel, "radius": s.craft.radius,
-            "vmax": s.craft.vmax, "mode": s.craft.nav.mode as u8, "target": s.craft.nav.target, "far": s.far, "fx": s.fx })
+            "vmax": s.craft.vmax, "mode": s.craft.nav.mode as u8, "target": s.craft.nav.target, "far": s.far, "fx": s.fx, "hp": s.hp })
     };
     Value::Array(m.ships.iter().map(one).collect())
+}
+fn wrecks_json(m: &Inner) -> Value {
+    Value::Array(m.wrecks.values().map(|w| json!({ "id": w.id, "name": w.name, "hull": w.hull, "pos": w.pos, "radius": w.radius, "far": w.far })).collect())
 }
 fn rocks_json(m: &Inner) -> Value {
     Value::Array(m.rocks.values().map(|r| json!({ "id": r.id, "type": r.ty, "name": r.name, "pos": r.pos, "radius": r.radius, "qty": r.qty, "belt": r.belt, "far": r.far })).collect())
@@ -143,7 +148,7 @@ mod tests {
         let mut a = Mirror(Inner::new(rules_of(rules).unwrap()));
         let mut b = Inner::new(rules_of(rules).unwrap());
         let motion = Motion { id: 7, pos: [0.0; 3], vel: [0.0; 3], vmax: 300.0, tau: 3.0, nav: Nav::default() };
-        let add = View { reset: true, add: vec![Entity::Ship { name: "x".into(), hull: "h".into(), radius: 40.0, mass: 1.3e6, look: 1, motion, fx: vec![] }], ..Default::default() };
+        let add = View { reset: true, add: vec![Entity::Ship { name: "x".into(), hull: "h".into(), radius: 40.0, mass: 1.3e6, look: 1, motion, fx: vec![], hp: ray_proto::protocol::HP_FULL }], ..Default::default() };
         b.apply(1, &add);
         assert_eq!(a.apply_frame(&Pkt::tick(1, add).encode()), Some(true));
         let go = View { mv: vec![Turn { id: 7, at: 0, nav: Some(Nav { point: Some([1e4, 0.0, 0.0]), ..Nav::new(Mode::Goto) }), vmax: None, tau: None }], ..Default::default() };

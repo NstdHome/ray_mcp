@@ -17,13 +17,16 @@
 //   sum    — now and then: XOR of motion_hash over every ship known, to check the client still flies as the server does
 //   fx     — ships' modules at work, told anew when they change (a ship added comes with its own): every pilot who
 //            sees a ship sees its drills on their asteroids, not only its own pilot
+//   hp     — ships' strength, told anew when it changes (a hit, a repair; a ship added comes with its own)
+// A wreck (what is left of a lost ship) is known as an asteroid is: told once, there till it is removed; a ship may fly
+// to it (an order's target) but does not bump into it.
 // What the pilot knows is what its ship sees (within GRID) and what those ships fly by (their orders' targets): a ship
 // beyond GRID that a seen one orbits is known too, marked far, flown but not shown.
 //
 // The bodies a ship bumps into besides ships (motion.rs Solid) are the asteroids known and the celestials with a radius:
 // as the server, the client flies a tick by the asteroids as the last tick left them.
 use crate::motion::{craft_hash, dist, fly_substep, Craft, HasCraft, Id, Rules, Solid, Target, V3, STEP, SUBSTEPS, TICK};
-use crate::protocol::{time_of, Entity, Fx, Motion, Turn, View};
+use crate::protocol::{time_of, Entity, Fx, Hp, Motion, Turn, View};
 use std::collections::{BTreeMap, HashMap};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -35,6 +38,8 @@ pub struct MShip {
     pub far: bool,
     /// its modules at work (a drill on an asteroid…): what everyone who sees the ship sees it do
     pub fx: Vec<Fx>,
+    /// its strength: shield, armour, structure, each the share of its whole
+    pub hp: Hp,
 }
 impl HasCraft for MShip {
     fn craft(&self) -> &Craft { &self.craft }
@@ -54,6 +59,17 @@ pub struct MRock {
     pub far: bool,
 }
 
+/// what is left of a lost ship: its pilot's name, its hull
+#[derive(Clone, Debug, PartialEq)]
+pub struct MWreck {
+    pub id: Id,
+    pub name: String,
+    pub hull: String,
+    pub pos: V3,
+    pub radius: f64,
+    pub far: bool,
+}
+
 pub fn craft_of(m: &Motion, radius: f64, mass: f64) -> Craft {
     Craft { id: m.id, pos: m.pos, vel: m.vel, radius, mass, vmax: m.vmax, tau: m.tau, nav: m.nav.clone() }
 }
@@ -64,6 +80,7 @@ pub struct Mirror {
     pub ships: Vec<MShip>,
     pub(crate) index: HashMap<Id, usize>,
     pub rocks: BTreeMap<Id, MRock>,
+    pub wrecks: BTreeMap<Id, MWreck>,
     pub celestials: HashMap<Id, Target>,
     pub tick: u64,
     pub time: f64,
@@ -78,7 +95,7 @@ pub struct Mirror {
 
 impl Mirror {
     pub fn new(rules: Rules) -> Mirror {
-        Mirror { rules, ships: Vec::new(), index: HashMap::new(), rocks: BTreeMap::new(), celestials: HashMap::new(), tick: 0, time: 0.0, ready: false, lost: false, me: None, solids: Vec::new() }
+        Mirror { rules, ships: Vec::new(), index: HashMap::new(), rocks: BTreeMap::new(), wrecks: BTreeMap::new(), celestials: HashMap::new(), tick: 0, time: 0.0, ready: false, lost: false, me: None, solids: Vec::new() }
     }
     /// the system's celestials: what ships fly by besides ships and asteroids
     pub fn set_celestials(&mut self, list: impl IntoIterator<Item = (Id, Target)>) {
@@ -89,6 +106,7 @@ impl Mirror {
         self.ships.clear();
         self.index.clear();
         self.rocks.clear();
+        self.wrecks.clear();
         self.ready = false;
         self.solids = self.solids_now();
     }
@@ -98,7 +116,7 @@ impl Mirror {
     }
     pub fn ship(&self, id: Id) -> Option<&MShip> { self.index.get(&id).map(|&i| &self.ships[i]) }
     pub fn ship_mut(&mut self, id: Id) -> Option<&mut MShip> { self.index.get(&id).map(|&i| &mut self.ships[i]) }
-    pub fn has(&self, id: Id) -> bool { self.index.contains_key(&id) || self.rocks.contains_key(&id) }
+    pub fn has(&self, id: Id) -> bool { self.index.contains_key(&id) || self.rocks.contains_key(&id) || self.wrecks.contains_key(&id) }
     /// where an id is and how big: a ship, an asteroid, a celestial
     pub fn resolve(&self, id: Id) -> Option<Target> {
         if let Some(s) = self.ship(id) { return Some(s.craft.target()); }
@@ -106,6 +124,7 @@ impl Mirror {
     }
     pub(crate) fn other(&self, id: Id) -> Option<Target> {
         if let Some(r) = self.rocks.get(&id) { return Some(Target { pos: r.pos, radius: r.radius }); }
+        if let Some(w) = self.wrecks.get(&id) { return Some(Target { pos: w.pos, radius: w.radius }); }
         self.celestials.get(&id).copied()
     }
 
@@ -113,16 +132,19 @@ impl Mirror {
         if let Some(i) = self.index.remove(&id) {
             self.ships.swap_remove(i);
             if i < self.ships.len() { self.index.insert(self.ships[i].craft.id, i); }
-        } else {
-            self.rocks.remove(&id);
+        } else if self.rocks.remove(&id).is_none() {
+            self.wrecks.remove(&id);
         }
     }
     fn put(&mut self, e: &Entity) {
         self.delete(e.id());
         match e {
-            Entity::Ship { name, hull, radius, mass, look, motion, fx } => {
+            Entity::Ship { name, hull, radius, mass, look, motion, fx, hp } => {
                 self.index.insert(motion.id, self.ships.len());
-                self.ships.push(MShip { craft: craft_of(motion, *radius, *mass), name: name.clone(), hull: hull.clone(), look: *look, far: false, fx: fx.clone() });
+                self.ships.push(MShip { craft: craft_of(motion, *radius, *mass), name: name.clone(), hull: hull.clone(), look: *look, far: false, fx: fx.clone(), hp: *hp });
+            }
+            Entity::Wreck { id, name, hull, pos, radius } => {
+                self.wrecks.insert(*id, MWreck { id: *id, name: name.clone(), hull: hull.clone(), pos: *pos, radius: *radius, far: false });
             }
             Entity::Rock { id, ty, name, pos, radius, qty, seed, belt } => {
                 self.rocks.insert(*id, MRock { id: *id, ty: ty.clone(), name: name.clone(), pos: *pos, radius: *radius, qty: *qty, seed: *seed, belt: *belt, far: false });
@@ -164,6 +186,7 @@ impl Mirror {
         }
         if !view.remove.is_empty() || !view.add.is_empty() || !view.upd.is_empty() || view.reset { self.solids = self.solids_now(); }
         for f in &view.fx { if let Some(s) = self.ship_mut(f.id) { s.fx = f.fx.clone(); } }
+        for h in &view.hp { if let Some(s) = self.ship_mut(h.id) { s.hp = h.hp; } }
         self.tick = tick;
         self.time = time;
         self.ready = true;
@@ -173,6 +196,7 @@ impl Mirror {
         let far = |id: Id, pos: V3| me.map(|(mid, mpos)| id != mid && dist(mpos, pos) > grid).unwrap_or(false);
         for s in self.ships.iter_mut() { s.far = far(s.craft.id, s.craft.pos); }
         for r in self.rocks.values_mut() { r.far = far(r.id, r.pos); }
+        for w in self.wrecks.values_mut() { w.far = far(w.id, w.pos); }
     }
 
     // one tick of flight from self.time: the server's substeps, the course changes at the substeps they came at
@@ -190,8 +214,10 @@ impl Mirror {
         };
         for i in 0..SUBSTEPS {
             turn(self, i);
-            let (rocks, cel) = (&self.rocks, &self.celestials);
-            let other = |id: Id| rocks.get(&id).map(|r| Target { pos: r.pos, radius: r.radius }).or_else(|| cel.get(&id).copied());
+            let (rocks, wrecks, cel) = (&self.rocks, &self.wrecks, &self.celestials);
+            let other = |id: Id| {
+                rocks.get(&id).map(|r| Target { pos: r.pos, radius: r.radius }).or_else(|| wrecks.get(&id).map(|w| Target { pos: w.pos, radius: w.radius })).or_else(|| cel.get(&id).copied())
+            };
             fly_substep(&mut self.ships, &self.index, t0 + i as f64 * STEP, &self.rules, &other, &self.solids);
         }
         turn(self, SUBSTEPS);

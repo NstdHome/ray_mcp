@@ -98,7 +98,7 @@ fn celestials() -> Val {
 /// the pilot's ship as it first comes into view: at rest 20 km from the rock
 pub fn ship_entity() -> Entity {
     let motion = Motion { id: SHIP_ENTITY, pos: [380000.0, 0.0, 0.0], vel: [0.0; 3], vmax: 300.0, tau: 3.0, nav: Nav::default() };
-    Entity::Ship { name: "Стриж".into(), hull: "hull.t".into(), radius: 50.0, mass: 1.3e6, look: 7, motion, fx: vec![] }
+    Entity::Ship { name: "Стриж".into(), hull: "hull.t".into(), radius: 50.0, mass: 1.3e6, look: 7, motion, fx: vec![], hp: ray_proto::protocol::HP_FULL }
 }
 pub fn rock_entity() -> Entity {
     Entity::Rock { id: ROCK, ty: "ore.x".into(), name: "Камень".into(), pos: [400000.0, 0.0, 0.0], radius: 200.0, qty: 5000, seed: 1, belt: BELT }

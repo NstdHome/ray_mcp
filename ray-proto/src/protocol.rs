@@ -25,8 +25,9 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 // 2: binary frames (1 was JSON); 3: a ship's working modules in the view (Entity::Ship fx, the part fx) — what every
 // pilot who sees the ship sees it do; 4: bodies collide (motion.rs collide) — a ship's mass (Entity::Ship), an
-// asteroid's radius as it shrinks while mined (Upd)
-pub const PROTOCOL_VERSION: i64 = 4;
+// asteroid's radius as it shrinks while mined (Upd); 5: ships can be lost — a ship's strength (Entity::Ship hp, the part
+// hp: its shield, armour and structure, each a share of its whole), a lost ship's wreck (Entity::Wreck)
+pub const PROTOCOL_VERSION: i64 = 5;
 // A client says its version in the socket's address (/ws?v=4; none — 1, the JSON clients of before). Another version is
 // accepted and closed at once with this code, the reason a message — {"key":"net.version","args":{"server":4,"client":1}}:
 // a client of any age reads a close frame, and the key says what to do (a browser renders it, a bot shows it).
@@ -123,6 +124,7 @@ pub mod err {
     pub const NO_MISSION: &str = "no_mission";
     pub const NOT_DONE: &str = "not_done"; // not all of the ore yet
     pub const NOT_SOLD: &str = "not_sold";
+    pub const INSURE: &str = "insure"; // a ship not to be insured: a rookie one, one nobody sells, one insured already
     pub const NO_JETONS: &str = "no_jetons";
 }
 
@@ -192,20 +194,35 @@ pub struct ShipFx {
     pub fx: Vec<Fx>,
 }
 
-/// What comes into view: a ship or an asteroid. A ship's look — the seed its model is built by (the hash of the ship's
-/// own id: the same ship looks the same every time it is out in space); fx — its modules at work.
+/// A ship's strength as everyone who sees it sees it: its shield, armour and structure, each the share of its whole
+/// (1 — whole, 0 — gone; the structure gone — the ship is lost).
+pub type Hp = [f32; 3];
+/// a ship whole
+pub const HP_FULL: Hp = [1.0, 1.0, 1.0];
+
+/// What comes into view: a ship, an asteroid, a wreck. A ship's look — the seed its model is built by (the hash of the
+/// ship's own id: the same ship looks the same every time it is out in space); fx — its modules at work; hp — its
+/// strength. A wreck — what is left of a lost ship: its pilot's name and its hull (what it was), where, how big.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Entity {
-    Ship { name: String, hull: String, radius: f64, mass: f64, look: u32, motion: Motion, fx: Vec<Fx> },
+    Ship { name: String, hull: String, radius: f64, mass: f64, look: u32, motion: Motion, fx: Vec<Fx>, hp: Hp },
     Rock { id: Id, #[serde(rename = "type")] ty: String, name: String, pos: V3, radius: f64, qty: i64, seed: u32, belt: Id },
+    Wreck { id: Id, name: String, hull: String, pos: V3, radius: f64 },
 }
 impl Entity {
     pub fn id(&self) -> Id {
         match self {
             Entity::Ship { motion, .. } => motion.id,
-            Entity::Rock { id, .. } => *id,
+            Entity::Rock { id, .. } | Entity::Wreck { id, .. } => *id,
         }
     }
+}
+
+/// A ship's strength now (told when it changes; a ship added comes with its own).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ShipHp {
+    pub id: Id,
+    pub hp: Hp,
 }
 
 /// An asteroid's ore now, and its radius: a rock shrinks as it is mined.
@@ -228,12 +245,13 @@ pub struct View {
     pub upd: Vec<Upd>,
     pub sum: Option<u32>,
     pub fx: Vec<ShipFx>,
+    pub hp: Vec<ShipHp>,
 }
 
 impl View {
     pub fn is_empty(&self) -> bool {
         !self.reset && self.gone.is_empty() && self.mv.is_empty() && self.remove.is_empty() && self.add.is_empty() && self.key.is_empty() && self.upd.is_empty() && self.sum.is_none()
-            && self.fx.is_empty()
+            && self.fx.is_empty() && self.hp.is_empty()
     }
 }
 
@@ -249,6 +267,7 @@ enum Part {
     Upd(Vec<Upd>),
     Sum(u32),
     Fx(Vec<ShipFx>),
+    Hp(Vec<ShipHp>),
 }
 #[derive(Serialize)]
 enum PartRef<'a> {
@@ -261,6 +280,7 @@ enum PartRef<'a> {
     Upd(&'a [Upd]),
     Sum(u32),
     Fx(&'a [ShipFx]),
+    Hp(&'a [ShipHp]),
 }
 
 /// the view on the wire (postcard): its parts
@@ -284,6 +304,7 @@ impl<'de> Visitor<'de> for PartsVisitor {
                 Part::Upd(x) => v.upd = x,
                 Part::Sum(x) => v.sum = Some(x),
                 Part::Fx(x) => v.fx = x,
+                Part::Hp(x) => v.hp = x,
             }
         }
         Ok(WireView(v))
@@ -313,7 +334,7 @@ mod tick_view {
             let mut n = 0;
             n += v.reset as usize + !v.gone.is_empty() as usize + !v.mv.is_empty() as usize + !v.remove.is_empty() as usize;
             n += !v.add.is_empty() as usize + !v.key.is_empty() as usize + !v.upd.is_empty() as usize + v.sum.is_some() as usize;
-            n += !v.fx.is_empty() as usize;
+            n += !v.fx.is_empty() as usize + !v.hp.is_empty() as usize;
             let mut seq = s.serialize_seq(Some(n))?;
             if v.reset { seq.serialize_element(&PartRef::Reset)?; }
             if !v.gone.is_empty() { seq.serialize_element(&PartRef::Gone(&v.gone))?; }
@@ -324,6 +345,7 @@ mod tick_view {
             if !v.upd.is_empty() { seq.serialize_element(&PartRef::Upd(&v.upd))?; }
             if let Some(x) = v.sum { seq.serialize_element(&PartRef::Sum(x))?; }
             if !v.fx.is_empty() { seq.serialize_element(&PartRef::Fx(&v.fx))?; }
+            if !v.hp.is_empty() { seq.serialize_element(&PartRef::Hp(&v.hp))?; }
             seq.end()
         }
     }
@@ -371,11 +393,19 @@ mod tests {
         // a ship's modules at work: the part fx goes and comes (and a ship told with its own)
         let fx = vec![Fx { ty: "mod.drill".into(), target: Some(2001), start: 12.5, cycle: 60.0 }, Fx { ty: "mod.afterburner".into(), target: None, start: 3.0, cycle: 10.0 }];
         let motion = Motion { id: 1001, pos: [1.0, 2.0, 3.0], vel: [0.0; 3], vmax: 200.0, tau: 2.0, nav: Nav::default() };
-        let v = View { add: vec![Entity::Ship { name: "a".into(), hull: "h".into(), radius: 40.0, mass: 1.3e6, look: 1, motion, fx: fx.clone() }], fx: vec![ShipFx { id: 1002, fx: vec![] }, ShipFx { id: 1003, fx }], ..Default::default() };
+        let v = View { add: vec![Entity::Ship { name: "a".into(), hull: "h".into(), radius: 40.0, mass: 1.3e6, look: 1, motion, fx: fx.clone(), hp: HP_FULL }], fx: vec![ShipFx { id: 1002, fx: vec![] }, ShipFx { id: 1003, fx }], ..Default::default() };
         match Pkt::decode(&tick_bytes(6, &v)).unwrap() {
             Pkt::Tick { view, .. } => assert_eq!(view, v),
             p => panic!("{p:?}"),
         }
+        // a ship's strength: the part hp goes and comes; a wreck comes into view
+        let v = View { add: vec![Entity::Wreck { id: 3001, name: "Сокол-101".into(), hull: "hull.earth".into(), pos: [5.0, 6.0, 7.0], radius: 40.0 }], hp: vec![ShipHp { id: 1002, hp: [0.25, 1.0, 1.0] }], ..Default::default() };
+        assert!(!v.is_empty());
+        match Pkt::decode(&tick_bytes(7, &v)).unwrap() {
+            Pkt::Tick { view, .. } => assert_eq!(view, v),
+            p => panic!("{p:?}"),
+        }
+        assert_eq!(view_bytes(&View { hp: vec![ShipHp { id: 1002, hp: [0.5, 1.0, 1.0] }], ..Default::default() }).len(), 1 + 1 + 1 + 2 + 12, "a hit: a dozen bytes and its ship's id");
     }
 
     #[test]
