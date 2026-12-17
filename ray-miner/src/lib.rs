@@ -10,6 +10,11 @@
 // with that ore — and flies to the clan's station as soon as the hold and the station's hangar have the units asked
 // (or the hold is full), unloads, hands the mission in (missionDone: the clan pays, the rating grows) and takes the next.
 //
+// Pirates: a raid on its ship — the game's notice «Пираты варпают к вам», «Засада пиратов»… (or ships in sight hitting
+// it) — cuts whatever step the miner is at: it flies at once to the station it unloads at (the pirates leave a ship that
+// warped off), waits there hide (a minute) and goes on. Held by a scrambler it cannot warp: it waits till the scrambler
+// is off and goes; a ship lost — its pilot wakes at home, docked, and the miner goes on from there.
+//
 //   let mut m = Miner::new(MinerOptions { url, key, pilot: Some("Стриж-137".into()), ..Default::default() });
 //   let stop = m.stopper();                      // from another task: stop.stop() — the miner ends at once, «остановлен»
 //   let (code, summary) = m.run().await;
@@ -43,9 +48,11 @@ pub struct MinerOptions {
     pub claims: Claims,
     /// the agents' missions: taken at a clan's station, its ore mined, handed in (false — any ore, home only)
     pub missions: bool,
+    /// away from a raid: how long it stays docked before it flies again
+    pub hide: Duration,
 }
 impl Default for MinerOptions {
-    fn default() -> MinerOptions { MinerOptions { url: "ws://127.0.0.1:8771/ws".into(), key: String::new(), pilot: None, belt: None, full: 0.95, once: false, max: None, lang: None, keep: KEEP, claims: Claims::default(), missions: true } }
+    fn default() -> MinerOptions { MinerOptions { url: "ws://127.0.0.1:8771/ws".into(), key: String::new(), pilot: None, belt: None, full: 0.95, once: false, max: None, lang: None, keep: KEEP, claims: Claims::default(), missions: true, hide: HIDE } }
 }
 
 /// The mission the miner works for: its ore, the units still to bring (what the station's hangar holds counted off), the
@@ -60,6 +67,12 @@ pub struct Goal {
 
 /// the share of the drill's range a miner keeps from its rock
 pub const KEEP: f64 = 0.7;
+/// away from a raid: the wait at the station before it flies again (the design's «ждёт минуту»)
+pub const HIDE: Duration = Duration::from_secs(60);
+/// the game's notices of a raid on the pilot's ship: a usual one, an ambush (a scrambler in wait), a strong one, the lair's
+pub const RAIDS: [&str; 4] = ["notice.raid", "notice.raid_ambush", "notice.raid_strong", "notice.raid_lair"];
+// the game's notices of a ship lost: notice.lost, lost_by, lost_police
+const LOST: &str = "notice.lost";
 
 /// The rocks the miners of one fleet took: a rock taken is no other's choice till it is let go (the drilling over, the
 /// miner home or stopped). Clones share the set.
@@ -105,6 +118,10 @@ pub struct Summary {
     pub missions: u32,
     pub handed: u32,
     pub paid: i64,
+    /// the raids on its ship, the ones it got away from, the ships it lost
+    pub raids: u32,
+    pub fled: u32,
+    pub ships_lost: u32,
     pub reason: String,
 }
 
@@ -124,8 +141,22 @@ impl Stopper {
 enum Stop {
     Done(&'static str),
     Err(CallError),
+    // a raid on the ship: its words
+    Raid(String),
 }
 impl From<CallError> for Stop { fn from(e: CallError) -> Stop { Stop::Err(e) } }
+
+/// the raids in a summary's words: «; налётов 2, ушёл 1, кораблей потеряно 1» (none — nothing)
+pub fn raids_text(s: &Summary) -> String {
+    if s.raids == 0 && s.ships_lost == 0 { return String::new(); }
+    format!("; налётов {}, ушёл {}, кораблей потеряно {}", s.raids, s.fled, s.ships_lost)
+}
+
+// seconds in words: whole, else one decimal with a comma («60», «0,5»)
+fn secs_text(d: Duration) -> String {
+    let s = (d.as_secs_f64() * 10.0).round() / 10.0;
+    if s.fract() == 0.0 { format!("{s:.0}") } else { format!("{s:.1}").replace('.', ",") }
+}
 
 // a clan's rating in words: two decimals, a comma («0,26»)
 fn rating_text(r: f64) -> String { format!("{r:.2}").replace('.', ",") }
@@ -142,8 +173,9 @@ pub struct Miner {
     deadline: Option<Instant>,
     empty_belts: HashSet<String>,
     home: Option<String>,
-    // the game's notices logged so far
+    // the game's notices logged so far, and the raids' ones answered (the connection's numbers: a new one counts anew)
     seen: u64,
+    raid_seen: u64,
     stop: Arc<watch::Sender<bool>>,
     // this miner among the ones that share Claims
     n: u64,
@@ -159,7 +191,7 @@ impl Miner {
         let o = MinerOptions { full: o.full.clamp(0.05, 1.0), keep: o.keep.clamp(0.2, 0.9), ..o };
         let n = MINERS.fetch_add(1, Ordering::Relaxed);
         Miner {
-            o, summary: Summary::default(), log: Box::new(|m| println!("{} {m}", now_s())), deadline, empty_belts: HashSet::new(), home: None, seen: 0,
+            o, summary: Summary::default(), log: Box::new(|m| println!("{} {m}", now_s())), deadline, empty_belts: HashSet::new(), home: None, seen: 0, raid_seen: 0,
             stop: Arc::new(watch::channel(false).0), n, stock: Default::default(), no_agents: HashSet::new(),
         }
     }
@@ -179,8 +211,17 @@ impl Miner {
     fn say(&self, m: impl AsRef<str>) { (self.log)(m.as_ref()); }
     fn left(&self) -> Duration { self.deadline.map(|d| d.saturating_duration_since(Instant::now())).unwrap_or(Duration::MAX) }
 
-    // wait for a condition, no longer than the miner has left
+    // wait for a condition, no longer than the miner has left; a raid on the ship cuts it short (Stop::Raid)
     async fn wait(&self, c: &Client, cond: impl Fn(&State) -> bool, t: Duration) -> Result<(), Stop> {
+        let seen = self.raid_seen;
+        self.wait_as(c, move |s: &State| cond(s) || Miner::raid_in(s, seen).is_some(), t).await?;
+        match Miner::raid_in(&c.state(), seen) {
+            Some(why) => Err(Stop::Raid(why)),
+            None => Ok(()),
+        }
+    }
+    // wait for a condition whatever happens around (away from a raid)
+    async fn wait_as(&self, c: &Client, cond: impl Fn(&State) -> bool, t: Duration) -> Result<(), Stop> {
         if self.stopped() { return Err(Stop::Done(STOPPED)); }
         let left = self.left();
         if left.is_zero() { return Err(Stop::Done("время вышло")); }
@@ -193,6 +234,34 @@ impl Miner {
             },
             _ = stop.wait_for(|s| *s) => Err(Stop::Done(STOPPED)),
         }
+    }
+    // the same, out of time — false (not an error)
+    async fn wait_up_to(&self, c: &Client, cond: impl Fn(&State) -> bool, t: Duration) -> Result<bool, Stop> {
+        match self.wait_as(c, cond, t).await {
+            Ok(()) => Ok(true),
+            Err(Stop::Err(e)) if e.is(code::TIMEOUT) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// A raid on the own ship: the game's notice of one not answered yet (its number after seen), else ships in sight
+    /// hitting it (a raid that came before this connection; a pilot). Its words for the log; none — calm.
+    pub fn raid_in(s: &State, seen: u64) -> Option<String> {
+        if let Some(n) = s.notices.iter().rev().find(|n| n.seq > seen && RAIDS.contains(&n.key.as_str())) { return Some(n.text.clone()); }
+        let a = s.attackers();
+        (!a.is_empty()).then(|| format!("по кораблю бьют: {}", a.iter().map(|t| t.name.as_str()).collect::<Vec<_>>().join(", ")))
+    }
+    // the game's notices since the last look: into the log; a ship lost counted
+    fn hear(&mut self, c: &Client) {
+        let (new, seq): (Vec<(String, String)>, u64) = {
+            let s = c.state();
+            (s.notices.iter().filter(|n| n.seq > self.seen).map(|n| (n.key.clone(), n.text.clone())).collect(), s.notice_seq)
+        };
+        for (key, text) in new {
+            if key.starts_with(LOST) { self.summary.ships_lost += 1; }
+            self.say(format!("Игра: {text}"));
+        }
+        self.seen = seq;
     }
 
     fn ore_units(s: &State) -> i64 { State::items(s.cargo()).iter().filter(|(_, ty, _)| s.type_of(ty).and_then(|t| t.get("cat")).and_then(Val::as_str) == Some("ore")).map(|i| i.2).sum() }
@@ -432,6 +501,68 @@ impl Miner {
         Ok(())
     }
 
+    // A raid: to the station it unloads at (the mission's clan's, else home) at once — the pirates leave a ship that
+    // warped off. Held by a scrambler: no warp — it waits till the scrambler is off (its pirate gone or killed), then asks
+    // again; the ship lost, its pilot wakes docked at home. Docked: a wait of hide, then the work goes on.
+    async fn flee(&mut self, c: &Client, home: &str, why: &str) -> Result<(), Stop> {
+        self.summary.raids += 1;
+        // (what came of it counted from the raid's notice: the ship may be lost before the miner could answer)
+        let from = {
+            let s = c.state();
+            s.notices.iter().rev().find(|n| n.seq > self.raid_seen && RAIDS.contains(&n.key.as_str())).map(|n| n.seq - 1).unwrap_or(s.notice_seq)
+        };
+        self.raid_seen = c.state().notice_seq;
+        let to = self.goal(&c.state(), home).map(|g| g.station).unwrap_or_else(|| home.to_string());
+        let Some(st) = c.state().celestial(&to) else { return Err(CallError::own(err::NO_TARGET, "", format!("Не нашёл станцию {to}")).into()) };
+        self.say(format!("Налёт: {why} — ухожу на «{}»", st.name));
+        // (the drills off: nothing to wait for at the station)
+        let on: Vec<u32> = c.state().modules().iter().filter(|m| m.flag("active") && !m.flag("stopping")).map(|m| m.id).collect();
+        for m in on { c.call(m, "deactivate", Val::map()).await?; }
+        let mut held = false;
+        while !c.state().docked() {
+            // (the state let go before the wait: it is the client's while it waits)
+            let by = c.state().held_by();
+            if let Some(h) = by {
+                if !held { self.say(format!("«{}» держит глушителем — варп невозможен; жду, пока глушитель снимут", h.name)); }
+                held = true;
+                self.wait_up_to(c, |s| s.docked() || s.held_by().is_none(), secs(600.0)).await?;
+                continue;
+            }
+            // no own ship in space (just lost: its pilot about to wake docked) — nothing to fly yet
+            if !c.state().in_space() {
+                self.wait_up_to(c, |s| s.docked() || s.in_space(), secs(10.0)).await?;
+                continue;
+            }
+            if !c.state().warping() {
+                if let Err(e) = c.call("Ship", "dock", val!({ "station": st.id })).await {
+                    if e.is(code::DISCONNECTED) { return Err(e.into()); }
+                    self.say(format!("Не ухожу: {}", e.message));
+                }
+            }
+            // the warp begun (then docked), docked, or held — else the dock asked again
+            if !self.wait_up_to(c, |s| s.docked() || s.warping() || s.held_by().is_some(), secs(60.0)).await? { continue; }
+            if c.state().warping() { self.wait_as(c, State::docked, secs(600.0)).await?; }
+        }
+        let lost = c.state().notices.iter().any(|n| n.seq > from && n.key.starts_with(LOST));
+        self.raid_seen = c.state().notice_seq;
+        self.hear(c);
+        if lost {
+            self.say("Корабль потерян в налёте — пилот дома");
+        } else {
+            self.summary.fled += 1;
+            self.summary.docked += 1;
+            let here = c.state().station().map(|s| s.str("name").to_string()).unwrap_or_default();
+            self.say(format!("Ушёл от налёта: причалил на «{here}»"));
+        }
+        // (lost: the raid is over — its pirates leave a ship gone)
+        let hide = if lost { Duration::ZERO } else { self.o.hide.min(self.left()) };
+        if !hide.is_zero() {
+            self.say(format!("Жду на станции {} с, пока пираты уйдут", secs_text(hide)));
+            if !self.pause(hide).await { return Err(Stop::Done(STOPPED)); }
+        }
+        Ok(())
+    }
+
     async fn unload(&mut self, c: &Client) -> Result<(), Stop> {
         let (cargo, hangar, ore) = {
             let s = c.state();
@@ -458,8 +589,7 @@ impl Miner {
             let n = Miner::ore_units(&c.state());
             if n > ore { self.summary.mined += n - ore; }
             ore = n;
-            for n in c.state().notices.iter().filter(|n| n.seq > self.seen) { (self.log)(&format!("Игра: {}", n.text)); }
-            self.seen = c.state().notice_seq;
+            self.hear(c);
             if c.state().docked() {
                 self.unload(c).await?;
                 ore = Miner::ore_units(&c.state());
@@ -519,6 +649,8 @@ impl Miner {
         let r = c.login_key(&self.o.key, None).await?;
         let names: Vec<String> = c.state().pilots().iter().filter_map(|p| p.get("name").and_then(Val::as_str).map(str::to_string)).collect();
         self.say(format!("Вошёл по ключу «{}»; пилоты аккаунта: {}", r.get("account").and_then(|a| a.get("bot")).and_then(Val::as_str).unwrap_or("?"), names.join(", ")));
+        // (the notices' numbers are this connection's)
+        (self.seen, self.raid_seen) = (0, 0);
         let p = c.enter(self.o.pilot.as_deref()).await?;
         self.summary.pilot = p.get("name").and_then(Val::as_str).unwrap_or("").to_string();
         if self.home.is_none() { self.home = c.state().home_station().map(|h| h.key); }
@@ -528,13 +660,19 @@ impl Miner {
         if let Some((what, clan)) = held { self.say(format!("Задание у пилота: {what} для «{clan}»")); }
         let mut errors = 0;
         loop {
-            match self.mine_loop(c, &home).await {
+            let r = match self.mine_loop(c, &home).await {
+                Err(Stop::Raid(why)) => self.flee(c, &home, &why).await,
+                r => r,
+            };
+            match r {
+                // away from a raid: the work goes on
+                Ok(()) => {}
                 Err(Stop::Err(e)) if !e.is(code::DISCONNECTED) && !FATAL.contains(&e.code.as_str()) && errors < 20 => {
                     errors += 1;
                     self.say(format!("Помеха: {} — начинаю шаг заново", e));
                     if !self.pause(secs(2.0)).await { return Err(Stop::Done(STOPPED)); }
                 }
-                r => return r,
+                Err(e) => return Err(e),
             }
         }
     }
@@ -575,6 +713,8 @@ impl Miner {
             match r {
                 Ok(()) => break,
                 Err(Stop::Done(why)) => { self.summary.reason = why.into(); break; }
+                // (a raid is answered in the session: never out here)
+                Err(Stop::Raid(why)) => { self.summary.reason = why; break; }
                 Err(Stop::Err(e)) => {
                     if let Some(k) = kicked { self.say(format!("Сервер отключил бота: {}", k.get("text").and_then(Val::as_str).unwrap_or(""))); self.summary.reason = "отключён сервером".into(); code = 1; break; }
                     if FATAL.contains(&e.code.as_str()) { self.say(format!("Ошибка: {e}")); self.summary.reason = e.code; code = 1; break; }
@@ -587,8 +727,8 @@ impl Miner {
         }
         let s = &self.summary;
         let missions = if self.o.missions { format!("; заданий взято {}, сдано {}, заплачено {}", s.missions, s.handed, s.paid) } else { String::new() };
-        self.say(format!("Итог: вылетов {}, варпов {}, захватов {}, добыто {} ед. руды, причаливаний {}, выгружено {} ед.{missions}; полёт сверен с сервером {} раз, расхождений {}{}",
-            s.undocked, s.warps, s.locked, s.mined, s.docked, s.unloaded, s.sums, s.lost, if s.reason.is_empty() { String::new() } else { format!(" — {}", s.reason) }));
+        self.say(format!("Итог: вылетов {}, варпов {}, захватов {}, добыто {} ед. руды, причаливаний {}, выгружено {} ед.{missions}{}; полёт сверен с сервером {} раз, расхождений {}{}",
+            s.undocked, s.warps, s.locked, s.mined, s.docked, s.unloaded, raids_text(s), s.sums, s.lost, if s.reason.is_empty() { String::new() } else { format!(" — {}", s.reason) }));
         (code, self.summary.clone())
     }
 }

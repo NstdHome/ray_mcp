@@ -63,7 +63,8 @@ pub struct Mock {
 
 pub fn rules() -> Val { j!({ "id": "rules", "grid": 250000, "warpMin": 150000, "warpAlign": 0.75, "warpCone": 10, "warpExit": 100, "warpBrake": 0.5, "approach": 50 }) }
 
-/// the content a HELLO carries: the rules of flight, two ores, a drill, a hull, a race and its home, a belt of ore Икс
+/// the content a HELLO carries: the rules of flight, two ores, a drill, a hull, a race and its home, a belt of ore Икс;
+/// a pirate's hull (npc), its gun and a scrambler
 pub fn content() -> Val {
     j!({
         "setting": [rules(), { "id": "start", "system": "sys", "station": "sys.st1" }],
@@ -71,7 +72,10 @@ pub fn content() -> Val {
             { "id": "ore.x", "cat": "ore", "name": "Руда Икс", "volume": 1 },
             { "id": "ore.y", "cat": "ore", "name": "Руда Игрек", "volume": 1 },
             { "id": "mod.drill", "cat": "module", "name": "Бур", "short": "Бур", "volume": 5, "yield": 10, "range": 12000, "cycle": 5 },
-            { "id": "hull.t", "cat": "hull", "name": "Таран", "volume": 1000, "cargo": 100 }
+            { "id": "hull.t", "cat": "hull", "name": "Таран", "volume": 1000, "cargo": 100 },
+            { "id": "npc.raider", "cat": "hull", "name": "Налётчик", "cls": "пиратский фрегат", "npc": true, "volume": 1000 },
+            { "id": "npc.gun", "cat": "module", "name": "Пиратский лазер", "npc": true, "damage": 160, "cycle": 4, "range": 15000 },
+            { "id": "mod.scram", "cat": "module", "name": "Варп-глушитель", "noWarp": true, "range": 9000, "cycle": 5 }
         ],
         "race": [{ "id": "earth", "name": "Земляне", "home": "sys.st1", "hull": "hull.t" }],
         "system": [{ "id": "sys", "name": "Система" }],

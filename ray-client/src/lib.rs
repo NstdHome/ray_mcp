@@ -14,7 +14,7 @@
 // too. Its own tests run against a stand-in server (mock.rs) — no game code needed.
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
-use ray_proto::mirror::Mirror;
+use ray_proto::mirror::{MShip, Mirror};
 use ray_proto::motion::{dist, Id, Mode, Rules, Target, V3};
 use ray_proto::protocol::{refusal_of, with_param, ClassSchema, Pkt, CALLS_PER_SECOND, CLOSE_VERSION, PROTOCOL_VERSION, VERSION_PARAM};
 use ray_proto::val::Val;
@@ -194,6 +194,11 @@ impl Mission {
 /// the distance between surfaces (what the game's ranges are measured by)
 pub fn surface(a: V3, ar: f64, b: V3, br: f64) -> f64 { (dist(a, b) - ar - br).max(0.0) }
 
+// a ship in the view as a thing
+fn ship_thing(s: &MShip) -> Thing {
+    Thing { id: s.craft.id, key: s.craft.id.to_string(), kind: "ship".into(), name: s.name.clone(), pos: s.craft.pos, radius: s.craft.radius, qty: 0, hull: s.hull.clone(), ore: String::new(), hp: Some(s.hp) }
+}
+
 /// What the connection knows.
 pub struct State {
     pub schema: Vec<ClassSchema>,
@@ -286,9 +291,7 @@ impl State {
     /// what the pilot knows near it: ships, asteroids and wrecks within the grid (not the far ones), and the celestials
     pub fn things(&self) -> Vec<Thing> {
         let m = &self.mirror;
-        let mut out: Vec<Thing> = m.ships.iter().filter(|s| !s.far).map(|s| Thing {
-            id: s.craft.id, key: s.craft.id.to_string(), kind: "ship".into(), name: s.name.clone(), pos: s.craft.pos, radius: s.craft.radius, qty: 0, hull: s.hull.clone(), ore: String::new(), hp: Some(s.hp),
-        }).collect();
+        let mut out: Vec<Thing> = m.ships.iter().filter(|s| !s.far).map(ship_thing).collect();
         out.extend(m.rocks.values().filter(|r| !r.far).map(|r| Thing {
             id: r.id, key: r.id.to_string(), kind: "asteroid".into(), name: r.name.clone(), pos: r.pos, radius: r.radius, qty: r.qty, hull: String::new(), ore: r.ty.clone(), hp: None,
         }));
@@ -305,6 +308,25 @@ impl State {
         let mut a: Vec<Thing> = self.things().into_iter().filter(|t| t.kind == "asteroid").collect();
         a.sort_by(|x, y| self.distance_to(x).total_cmp(&self.distance_to(y)));
         a
+    }
+    /// a hull of the content's pirates (npc): its ships are hostile to every pilot
+    pub fn is_pirate(&self, hull: &str) -> bool { self.type_of(hull).and_then(|t| t.get("npc")).is_some_and(Val::truthy) }
+    /// the pirates in sight
+    pub fn pirates(&self) -> Vec<Thing> { self.things().into_iter().filter(|t| t.kind == "ship" && self.is_pirate(&t.hull)).collect() }
+    // a module of a type that harms the ship it aims at: a weapon (damage), a scrambler (noWarp)
+    fn harms(&self, ty: &str) -> bool {
+        self.type_of(ty).is_some_and(|t| t.get("damage").and_then(Val::as_f64).is_some_and(|d| d > 0.0) || t.get("noWarp").is_some_and(Val::truthy))
+    }
+    // the other ships in the view whose modules at work aim at the own ship and are of a type that passes
+    fn aiming(&self, at_me: impl Fn(&str) -> bool) -> Vec<Thing> {
+        let Some(me) = self.me() else { return Vec::new() };
+        self.mirror.ships.iter().filter(|s| s.craft.id != me && s.fx.iter().any(|f| f.target == Some(me) && at_me(&f.ty))).map(ship_thing).collect()
+    }
+    /// the ships hitting the own one now: a weapon or a scrambler of theirs at work aims at it (pirates, or a pilot)
+    pub fn attackers(&self) -> Vec<Thing> { self.aiming(|ty| self.harms(ty)) }
+    /// the ship that holds the own one with a scrambler (its module of noWarp at work aims at it): no warp while it does
+    pub fn held_by(&self) -> Option<Thing> {
+        self.aiming(|ty| self.type_of(ty).and_then(|t| t.get("noWarp")).is_some_and(Val::truthy)).into_iter().next()
     }
     /// the asteroids other ships work at now (a module of theirs at work aimed at one: a drill) — what a miner leaves to them
     pub fn drilled_by_others(&self) -> std::collections::HashSet<Id> {
