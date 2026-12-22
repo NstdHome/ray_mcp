@@ -504,6 +504,7 @@ version = "0.1.0"
 dependencies = [
  "ray-client",
  "ray-proto",
+ "serde_json",
  "tokio",
 ]
 

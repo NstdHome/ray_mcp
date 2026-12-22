@@ -139,15 +139,28 @@ pub struct Thing {
 }
 
 /// A clan of the game (HELLO info.clans): its agents sit at its station — a mission is taken and handed in there, the
-/// clan pays in its own money (`money` — its words: one, a few, many, the plural: «слиток», «слитка», «слитков», «слитки»).
+/// clan pays in its own money (`money` — its words: one, a few, many, the plural: «слиток», «слитка», «слитков», «слитки»),
+/// spent in its shop only (Pilot.shopBuy, docked there).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Clan {
     pub id: String,
     pub name: String,
+    pub race: String,
     /// the station's key («yarilo.st1»)
     pub station: String,
     pub money: Vec<String>,
     pub agents: Vec<Agent>,
+    pub shop: Vec<Ware>,
+}
+/// A thing of a clan's shop: its type, the price in the clan's money, why it is not sold yet (None — it is), and the
+/// skill levels it asks — with every level those ask in turn, from none: [(skill, level)] (a skill's book is
+/// «book.<skill>»).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Ware {
+    pub ty: String,
+    pub price: i64,
+    pub later: Option<String>,
+    pub needs: Vec<(String, i64)>,
 }
 impl Clan {
     /// so much of the clan's money in words: 1 слиток, 3 слитка, 100 слитков
@@ -168,27 +181,94 @@ pub struct Agent {
     pub volume: f64,
     pub reward: i64,
 }
-/// The pilot's mission (Pilot.mission): so many units of an ore, from the belt named or any, handed in at the clan's
-/// station by `until` (ms since 1970).
+/// The pilot's mission (Pilot.mission), handed in at the clan's station by `until` (ms since 1970). Its kind: «mine» —
+/// so many units of an ore, from the belt named or any; a combat one (the setting «combat») — «den», «outpost», «depot»
+/// («Зачистка»: pirates at a place of the mission's own by the belt, its mark among the pilot's places) or «guard»
+/// («Охрана»: the clan's miners in the belt, kept from the raids for so many minutes); done when the server says so
+/// (site.done).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Mission {
     pub clan: String,
     pub level: i64,
+    pub kind: String,
     pub ore: String,
     pub qty: i64,
-    /// the belt's key the agent named («yarilo.b1»)
+    /// the belt's key the agent named («yarilo.b1»), its name
     pub belt: String,
+    pub belt_name: String,
     pub reward: i64,
     pub until: f64,
+    /// a combat mission's size: the waves, the depot's strength, the guard's minutes
+    pub size: f64,
+    /// a combat mission's place as the server plays it
+    pub site: Option<Site>,
 }
+/// The mission kinds a pilot asks an agent for (missionTake's kind): mining, «Зачистка» (the agent draws its
+/// architecture: den, outpost, depot), «Охрана».
+pub const ASK: [&str; 3] = ["mine", "clear", "guard"];
 impl Mission {
     /// a mission as the server sends it (Pilot.mission, missionTake's answer); None — none
     pub fn of(m: &Val) -> Option<Mission> {
         m.get("clan")?;
         let s = |f: &str| m.get(f).and_then(Val::as_str).unwrap_or("").to_string();
         let i = |f: &str| m.get(f).and_then(Val::as_int).unwrap_or(0);
-        Some(Mission { clan: s("clan"), level: i("level"), ore: s("ore"), qty: i("qty"), belt: s("belt"), reward: i("reward"), until: m.get("until").and_then(Val::as_f64).unwrap_or(0.0) })
+        let kind = Some(s("kind")).filter(|k| !k.is_empty()).unwrap_or_else(|| "mine".into());
+        Some(Mission { clan: s("clan"), level: i("level"), kind, ore: s("ore"), qty: i("qty"), belt: s("belt"), belt_name: s("beltName"), reward: i("reward"),
+            until: m.get("until").and_then(Val::as_f64).unwrap_or(0.0), size: m.get("size").and_then(Val::as_f64).unwrap_or(0.0), site: m.get("site").and_then(Site::of) })
     }
+    /// a combat mission: «Зачистка» or «Охрана»
+    pub fn is_combat(&self) -> bool { self.kind != "mine" }
+    /// at a place of its own (a mark): «Зачистка»
+    pub fn has_place(&self) -> bool { matches!(self.kind.as_str(), "den" | "outpost" | "depot") }
+    /// the server says it is done: hand it in
+    pub fn done(&self) -> bool { self.site.as_ref().is_some_and(|s| s.done) }
+}
+/// A combat mission's place as the server plays it (Pilot.mission.site): the waves come (wave of waves, alive of the
+/// last), the outpost's gates open, the depot's strength left (a share), the guard's seconds left and miners alive
+/// (running — the pilot is in the belt), done or failed.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Site {
+    pub pos: Option<V3>,
+    pub wave: i64,
+    pub waves: i64,
+    pub alive: i64,
+    pub open: bool,
+    pub depot: f64,
+    pub left: f64,
+    pub miners: i64,
+    pub running: bool,
+    pub done: bool,
+    pub failed: bool,
+}
+impl Site {
+    pub fn of(v: &Val) -> Option<Site> {
+        if !matches!(v, Val::Map(_)) { return None; }
+        let i = |f: &str| v.get(f).and_then(Val::as_int).unwrap_or(0);
+        let n = |f: &str| v.get(f).and_then(Val::as_f64).unwrap_or(0.0);
+        let b = |f: &str| v.get(f).is_some_and(Val::truthy);
+        let pos = v.get("pos").and_then(Val::as_list).and_then(|p| Some([p.first()?.as_f64()?, p.get(1)?.as_f64()?, p.get(2)?.as_f64()?]));
+        Some(Site { pos, wave: i("wave"), waves: i("waves"), alive: i("alive"), open: b("open"), depot: n("depot"), left: n("left"), miners: i("miners"), running: b("running"), done: b("done"), failed: b("failed") })
+    }
+}
+/// A mission's place the pilot knows (Pilot.places): its mark — the id of its first building, a warp's target from
+/// anywhere in the system —, its kind and level, the system, where it is, the pilot's own mission's (mine) or one its
+/// ship saw another warp to.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Place {
+    pub id: Id,
+    pub kind: String,
+    pub level: i64,
+    pub sys: String,
+    pub pos: V3,
+    pub mine: bool,
+}
+/// A ship parked at the station (Station.ships): another of the pilot's, boarded by Station.board; its modules' types.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Parked {
+    pub id: String,
+    pub hull: String,
+    pub name: String,
+    pub fit: Vec<String>,
 }
 
 /// the distance between surfaces (what the game's ranges are measured by)
@@ -262,6 +342,11 @@ impl State {
     pub fn content(&self, table: &str) -> &[Val] { self.info.get("content").and_then(|c| c.get(table)).and_then(Val::as_list).unwrap_or(&[]) }
     /// an item's type from the content: volume, a drill's yield and range, a hull's cargo…
     pub fn type_of(&self, id: &str) -> Option<&Val> { self.content("type").iter().find(|t| t.get("id").and_then(Val::as_str) == Some(id)) }
+    /// a skill's name (its book's: the books are the content's types «book.<skill>»)
+    pub fn skill_name(&self, id: &str) -> String {
+        let book = format!("book.{id}");
+        self.type_of(&book).and_then(|t| t.get("name")).and_then(Val::as_str).map(str::to_string).unwrap_or_else(|| id.to_string())
+    }
     pub fn type_name(&self, id: &str) -> String {
         let t = self.type_of(id);
         t.and_then(|t| t.get("short").or(t.get("name"))).and_then(Val::as_str).unwrap_or(id).to_string()
@@ -309,10 +394,78 @@ impl State {
         a.sort_by(|x, y| self.distance_to(x).total_cmp(&self.distance_to(y)));
         a
     }
-    /// a hull of the content's pirates (npc): its ships are hostile to every pilot
-    pub fn is_pirate(&self, hull: &str) -> bool { self.type_of(hull).and_then(|t| t.get("npc")).is_some_and(Val::truthy) }
+    /// a hull of the content's pirates (npc, not a building): its ships are hostile to every pilot
+    pub fn is_pirate(&self, hull: &str) -> bool { self.type_of(hull).is_some_and(|t| t.get("npc").is_some_and(Val::truthy) && !t.get("building").is_some_and(Val::truthy)) }
+    /// a mission place's building (the content's building hulls: the bunker, the gate, the depot): it does not move; a
+    /// strength of 0 — no weapon breaks it
+    pub fn is_building(&self, hull: &str) -> bool { self.type_of(hull).and_then(|t| t.get("building")).is_some_and(Val::truthy) }
     /// the pirates in sight
     pub fn pirates(&self) -> Vec<Thing> { self.things().into_iter().filter(|t| t.kind == "ship" && self.is_pirate(&t.hull)).collect() }
+    /// the buildings in sight (a mission's place)
+    pub fn buildings(&self) -> Vec<Thing> { self.things().into_iter().filter(|t| t.kind == "ship" && self.is_building(&t.hull)).collect() }
+    /// a hull's whole strength: shield + armour + structure (0 — a building no weapon breaks)
+    pub fn strength_of(&self, hull: &str) -> f64 {
+        let t = self.type_of(hull);
+        ["shield", "armor", "structure"].iter().map(|k| t.and_then(|t| t.get(k)).and_then(Val::as_f64).unwrap_or(0.0)).sum()
+    }
+    /// the own ship's strength left, a share of its whole (its three layers weighed by their size: Ship.stats); None —
+    /// not in space
+    pub fn strength(&self) -> Option<f64> {
+        let hp = self.mirror.ship(self.me()?)?.hp;
+        let st = self.ship().and_then(|s| s.get("stats"));
+        let whole: Vec<f64> = ["shield", "armor", "structure"].iter().map(|k| st.and_then(|s| s.get(k)).and_then(Val::as_f64).unwrap_or(1.0)).collect();
+        let sum: f64 = whole.iter().sum();
+        Some(if sum > 0.0 { hp.iter().zip(&whole).map(|(h, w)| *h as f64 * w).sum::<f64>() / sum } else { 1.0 })
+    }
+    /// the setting «combat» of the content (the places, the levels' belts and waves, the gates' range…)
+    pub fn combat(&self) -> Option<&Val> { self.setting("combat") }
+    /// the places of missions the pilot knows (Pilot.places), of its system
+    pub fn places(&self) -> Vec<Place> {
+        let list = self.pilot().and_then(|p| p.get("places")).and_then(Val::as_list).unwrap_or(&[]);
+        list.iter().filter_map(|p| {
+            let pos = p.get("pos")?.as_list()?;
+            Some(Place { id: Id::try_from(p.get("id")?.as_int()?).ok()?, kind: p.get("kind").and_then(Val::as_str).unwrap_or("").into(), level: p.get("level").and_then(Val::as_int).unwrap_or(0),
+                sys: p.get("sys").and_then(Val::as_str).unwrap_or("").into(), pos: [pos.first()?.as_f64()?, pos.get(1)?.as_f64()?, pos.get(2)?.as_f64()?], mine: p.get("mine").is_some_and(Val::truthy) })
+        }).collect()
+    }
+    /// the own mission's place (its mark)
+    pub fn my_place(&self) -> Option<Place> { self.places().into_iter().find(|p| p.mine) }
+    /// from the own ship to a point, m (infinite — not in space)
+    pub fn distance_to_point(&self, p: V3) -> f64 { self.me().and_then(|m| self.mirror.ship(m)).map(|s| dist(s.craft.pos, p)).unwrap_or(f64::INFINITY) }
+    /// the pilot's level of a skill (0 — none)
+    pub fn skill(&self, id: &str) -> i64 { self.pilot().and_then(|p| p.get("skills")).and_then(|s| s.get(id)).and_then(Val::as_int).unwrap_or(0) }
+    /// the highest level of a skill in the pilot's queue (0 — none queued)
+    pub fn queued(&self, id: &str) -> i64 {
+        let q = self.pilot().and_then(|p| p.get("queue")).and_then(Val::as_list).unwrap_or(&[]);
+        q.iter().filter(|e| e.get("skill").and_then(Val::as_str) == Some(id)).filter_map(|e| e.get("level").and_then(Val::as_int)).max().unwrap_or(0)
+    }
+    /// the skills the pilot has opened by reading their books (beyond the ones it has a level of)
+    pub fn books(&self) -> Vec<String> {
+        self.pilot().and_then(|p| p.get("books")).and_then(Val::as_list).unwrap_or(&[]).iter().filter_map(|b| b.as_str().map(str::to_string)).collect()
+    }
+    /// a skill open: a level of it, or its book read
+    pub fn skill_open(&self, id: &str) -> bool { self.skill(id) > 0 || self.books().iter().any(|b| b == id) }
+    /// the ships parked at the station the pilot is docked at (Station.ships): not the one it sits in
+    pub fn parked(&self) -> Vec<Parked> {
+        let list = self.station().and_then(|s| s.get("ships")).and_then(Val::as_list).unwrap_or(&[]);
+        let s = |v: &Val, k: &str| v.get(k).map(json_text).unwrap_or_default();
+        list.iter().map(|v| Parked { id: s(v, "id"), hull: s(v, "hull"), name: s(v, "name"),
+            fit: v.get("fit").and_then(Val::as_list).unwrap_or(&[]).iter().filter_map(|f| f.as_str().map(str::to_string)).collect() }).collect()
+    }
+    /// the hull the pilot sits in
+    pub fn hull(&self) -> String { self.ship().map(|s| s.str("hull").to_string()).unwrap_or_default() }
+    /// the module types fitted on the ship
+    pub fn fitted(&self) -> Vec<String> { self.modules().iter().map(|m| m.str("type").to_string()).collect() }
+    /// the weapons: modules whose type does damage
+    pub fn weapons(&self) -> Vec<&Obj> { self.modules().into_iter().filter(|m| self.type_of(m.str("type")).and_then(|t| t.get("damage")).and_then(Val::as_f64).is_some_and(|d| d > 0.0)).collect() }
+    /// the repairs: modules whose type gives a layer back (a shield booster, an armour repairer)
+    pub fn repairs(&self) -> Vec<&Obj> {
+        self.modules().into_iter().filter(|m| self.type_of(m.str("type")).is_some_and(|t| ["shieldRep", "armorRep"].iter().any(|k| t.get(k).and_then(Val::as_f64).is_some_and(|x| x > 0.0)))).collect()
+    }
+    /// the clan that sells a thing, and its ware
+    pub fn seller(&self, ty: &str) -> Option<(Clan, Ware)> {
+        self.clans().into_iter().find_map(|k| { let w = k.shop.iter().find(|w| w.ty == ty).cloned()?; Some((k, w)) })
+    }
     // a module of a type that harms the ship it aims at: a weapon (damage), a scrambler (noWarp)
     fn harms(&self, ty: &str) -> bool {
         self.type_of(ty).is_some_and(|t| t.get("damage").and_then(Val::as_f64).is_some_and(|d| d > 0.0) || t.get("noWarp").is_some_and(Val::truthy))
@@ -387,7 +540,16 @@ impl State {
                 reward: a.get("reward").and_then(Val::as_int).unwrap_or(0),
             }).collect();
             let money = k.get("money").and_then(Val::as_list).unwrap_or(&[]).iter().filter_map(|w| w.as_str().map(str::to_string)).collect();
-            Clan { id: s(k, "id"), name: s(k, "name"), station: s(k, "station"), money, agents }
+            let shop = k.get("shop").and_then(Val::as_list).unwrap_or(&[]).iter().map(|w| Ware {
+                ty: s(w, "type"),
+                price: w.get("price").and_then(Val::as_int).unwrap_or(0),
+                later: w.get("later").and_then(Val::as_str).map(str::to_string),
+                needs: w.get("needs").and_then(Val::as_list).unwrap_or(&[]).iter().filter_map(|n| {
+                    let n = n.as_list()?;
+                    Some((n.first()?.as_str()?.to_string(), n.get(1)?.as_int()?))
+                }).collect(),
+            }).collect();
+            Clan { id: s(k, "id"), name: s(k, "name"), race: s(k, "race"), station: s(k, "station"), money, agents, shop }
         }).collect()
     }
     pub fn clan(&self, id: &str) -> Option<Clan> { self.clans().into_iter().find(|k| k.id == id) }

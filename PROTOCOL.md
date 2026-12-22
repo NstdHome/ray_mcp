@@ -182,10 +182,11 @@ A5 01                           id = 165
 
 ```json
 [{"name":"Lobby","rpc":["loginGoogle","loginKey","loginToken","register","setLang"],"events":["kicked"]},
- {"name":"Pilot","rpc":["cheat","chooseRace","missionDecline","missionDone","missionDrop","missionTake","queueAdd",
-   "queueClear","queueMove","queueRemove","readBook","rename","setAttrs","setFace","shopBuy"],"events":["acted","changed","notice"]},
- {"name":"Ship","rpc":["alignTo","approach","dock","fit","group","keepAtRange","lock","moveTo","orbit","resync",
-   "setSpeed","stop","unfit","unlock","warpTo"],"events":["changed"]},
+ {"name":"Pilot","rpc":["cheat","chooseRace","insure","missionDecline","missionDone","missionDrop","missionTake",
+   "queueAdd","queueClear","queueMove","queueRemove","readBook","rename","setAttrs","setFace","shopBuy"],
+   "events":["acted","changed","notice"]},
+ {"name":"Ship","rpc":["alignTo","approach","dock","fit","gate","group","keepAtRange","lock","loot","moveTo","orbit",
+   "resync","setSpeed","stop","unfit","unlock","warpTo","wreck"],"events":["changed"]},
  {"name":"Module","rpc":["activate","deactivate"],"events":["changed"]},
  {"name":"Inventory","rpc":["move"],"events":["changed"]},
  {"name":"Station","rpc":["board","undock"],"events":["changed"]},
@@ -250,6 +251,18 @@ A5 01                           id = 165
   `reward` — сколько платит, `min` — на сколько минут игры оно рассчитано.
 - Бот берёт задание у старшего агента, которого открывает его рейтинг: `missionTake {clan, level}`; рейтинга мало или
   уровень ещё закрыт — отказ с кодом `mission`.
+
+**Боевые задания.** `missionTake {clan, level, kind}`: `kind` — `"mine"` (добыча, по умолчанию), `"clear"` («Зачистка»:
+агент сам выбирает, что зачищать, — `den` логово, `outpost` застава, `depot` склад) или `"guard"` («Охрана»: минуты
+в поясе задания). У задания с местом в космосе (`den`, `outpost`, `depot`) в `Pilot.state.places` появляется его
+метка — `{id, kind, level, sys, pos, mine}`: `id` — цель варпа из любой точки системы, `mine` — место своего задания
+(чужие места пилот узнаёт, увидев, как туда варпает другой корабль). `Pilot.state.mission.site` — как идёт бой:
+`{pos, wave, waves, alive, open, depot, left, miners, running, done, failed}` — волна из скольких, пиратов в живых,
+открыты ли ворота заставы, прочность склада, сколько осталось охраны (с), шахтёров в поясе, идёт ли, выполнено,
+провалено. Пираты в обзоре — корабли с корпусом `npc`; строения (склад, бункер, ворота) — корпуса с `npc` и
+`building`, их прочность — сумма `shield`, `armor` и `structure` типа. Выполнено (`site.done`) — сдать агенту, `missionDone`. Числа боя —
+в настройке `combat` (`content.setting`): уровни, их волны и размеры, `gateRange`, пилот уровня (`levels[].pilot`:
+флот корабля, навыки, техника — на нём посчитан уровень).
 
 ## 5. Вход: от соединения до корабля
 
@@ -373,7 +386,8 @@ A5 01                           id = 165
   inSpace,                        // true — в космосе
   cheats,                         // разрешены ли читы на этом сервере
   attrs, own, free, respecAt, skills, part, queue, trainAt, recent, books, now,   // атрибуты и навыки
-  clans, mission }                // кланы и задание агента
+  clans, mission,                 // кланы и задание агента (mission.site — бой на месте задания, раздел 4)
+  places }                        // метки мест заданий, известные пилоту: [{id, kind, level, sys, pos, mine}]
 ```
 
 | Метод | Аргументы | Результат |
@@ -388,11 +402,12 @@ A5 01                           id = 165
 | `queueMove` | `{from, to}` | `true` |
 | `queueClear` | — | `true` |
 | `readBook` | `{skill}` | `{skill}` |
-| `missionTake` | `{clan, level}` — на станции клана | `{mission}` |
+| `missionTake` | `{clan, level, kind?}` — на станции клана; `kind`: `mine`, `clear`, `guard` (раздел 4) | `{mission}` |
 | `missionDecline` | `{clan, level}` | `{free, rating}` |
 | `missionDone` | — | `{jetons, rating}` |
 | `missionDrop` | — | `{rating}` |
 | `shopBuy` | `{clan, type, qty?}` | `{jetons}` |
+| `insure` | `{ship?}` — на станции: корабль, в котором сидит (или стоящий здесь), у клана, что продаёт корпус | страховка |
 
 События:
 
@@ -460,6 +475,14 @@ A5 01                           id = 165
 | `unlock` | `{target}` | `true` (в тик; модули по этой цели выключаются) |
 
 Цель теряется сама, если ушла дальше `lockRange` или исчезла (модули по ней встают с сообщением).
+
+Места заданий и обломки:
+
+| Метод | Аргументы | Результат и ошибки |
+|---|---|---|
+| `gate` | `{gate}` — ворота заставы в обзоре | `true`; в тик — во вторую комнату. Дальше `combat.gateRange` от ворот — `out_of_range`; не ворота или ворота закрыты — `no_target` |
+| `wreck` | `{wreck}` — обломки в обзоре | `{id, name, hull, items}` — что в них; дальше `danger.lootRange` — `out_of_range` |
+| `loot` | `{wreck}` | `true`; в тик груз обломков — в трюм. Ошибки как у `wreck` |
 
 Оснастка:
 

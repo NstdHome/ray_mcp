@@ -74,6 +74,33 @@ async fn for_a_mission_only_the_rocks_of_its_ore_and_the_belts_with_it() {
 }
 
 #[tokio::test]
+async fn a_belt_out_of_one_ore_is_still_the_one_for_another() {
+    let m = Mock::start().await;
+    let c = Client::connect(&m.url).await.unwrap();
+    c.login_key(mock::KEY, None).await.unwrap();
+    c.enter(None).await.unwrap();
+    m.tick(View { reset: true, add: vec![mock::ship_entity(), mock::rock_entity()], ..Default::default() });
+    assert!(c.wait(|s| s.in_space() && s.asteroids().len() == 1, secs(5.0)).await);
+    let mut a = Miner::new(opts(&m.url, &Claims::default()));
+    let s = c.state();
+    let goal = |ore: &str| ray_miner::Goal { ore: ore.into(), need: 10, station: "sys.st1".into(), belt: "sys.b1".into() };
+    // the agent's belt mined out of Зет: a mission for it has nowhere to go, one for Икс goes there still, and so does a
+    // miner without one
+    a.found_empty("sys.b1", Some("ore.z"));
+    assert!(a.nowhere(&s, Some(&goal("ore.z"))).unwrap().contains("Ни в одном поясе с рудой «Руда Зет»"));
+    assert_eq!(a.nowhere(&s, Some(&goal("ore.x"))), None);
+    assert_eq!(a.choose_belt(&s, Some(&goal("ore.x"))).map(|b| b.key).ok(), Some("sys.b1".into()));
+    assert_eq!(a.nowhere(&s, None), None);
+    // no rock at all it may mine there: no mission's either
+    a.found_empty("sys.b1", None);
+    assert!(a.nowhere(&s, Some(&goal("ore.x"))).unwrap().contains("Ни в одном поясе с рудой «Руда Икс»"));
+    // looked anew for Икс: its marks and the one of no rock at all go, Зет's stays
+    assert_eq!(a.choose_belt(&s, Some(&goal("ore.x"))).map(|b| b.key).ok(), Some("sys.b1".into()));
+    assert_eq!(a.nowhere(&s, Some(&goal("ore.x"))), None);
+    assert!(a.nowhere(&s, Some(&goal("ore.z"))).is_some());
+}
+
+#[tokio::test]
 async fn it_keeps_at_its_distance_from_the_rock_and_lets_it_go_when_stopped() {
     let m = Mock::start().await;
     let fleet = Claims::default();

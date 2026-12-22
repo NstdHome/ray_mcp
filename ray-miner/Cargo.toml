@@ -12,3 +12,6 @@ publish = false
 ray-proto = { path = "../ray-proto" }
 ray-client = { path = "../ray-client" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+
+[dev-dependencies]
+serde_json = "1"

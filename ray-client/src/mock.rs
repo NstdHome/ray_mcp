@@ -64,22 +64,46 @@ pub struct Mock {
 pub fn rules() -> Val { j!({ "id": "rules", "grid": 250000, "warpMin": 150000, "warpAlign": 0.75, "warpCone": 10, "warpExit": 100, "warpBrake": 0.5, "approach": 50 }) }
 
 /// the content a HELLO carries: the rules of flight, two ores, a drill, a hull, a race and its home, a belt of ore Икс;
-/// a pirate's hull (npc), its gun and a scrambler
+/// a pirate's hull (npc), its gun and a scrambler; a fighter's: two frigates (Клинок: three big slots, +25 % damage, the
+/// power for a repair and two lasers; Шило: two), a laser, a shield booster, an armour repairer, the skills (the
+/// technique asks Фрегаты I) and the setting «combat» with its levels' pilots
 pub fn content() -> Val {
     j!({
-        "setting": [rules(), { "id": "start", "system": "sys", "station": "sys.st1" }],
+        "setting": [rules(), { "id": "start", "system": "sys", "station": "sys.st1" },
+            { "id": "combat", "gate": "npc.gate", "bunker": "npc.bunker", "gateRange": 2500, "levels": [
+                { "lv": 1, "pilot": { "fleet": "frigate", "skills": { "lasers": 1, "shield": 1 }, "tech": 2 } },
+                { "lv": 2, "pilot": { "fleet": "frigate", "skills": { "lasers": 2, "shield": 2 }, "tech": 2 } }
+            ] },
+            { "id": "pirates", "orbit": 1500 }],
         "type": [
             { "id": "ore.x", "cat": "ore", "name": "Руда Икс", "volume": 1 },
             { "id": "ore.y", "cat": "ore", "name": "Руда Игрек", "volume": 1 },
+            { "id": "ore.z", "cat": "ore", "name": "Руда Зет", "volume": 1 },
             { "id": "mod.drill", "cat": "module", "name": "Бур", "short": "Бур", "volume": 5, "yield": 10, "range": 12000, "cycle": 5 },
             { "id": "hull.t", "cat": "hull", "name": "Таран", "volume": 1000, "cargo": 100 },
             { "id": "npc.raider", "cat": "hull", "name": "Налётчик", "cls": "пиратский фрегат", "npc": true, "volume": 1000 },
             { "id": "npc.gun", "cat": "module", "name": "Пиратский лазер", "npc": true, "damage": 160, "cycle": 4, "range": 15000 },
-            { "id": "mod.scram", "cat": "module", "name": "Варп-глушитель", "noWarp": true, "range": 9000, "cycle": 5 }
+            { "id": "mod.scram", "cat": "module", "name": "Варп-глушитель", "noWarp": true, "range": 9000, "cycle": 5 },
+            { "id": "hull.f", "cat": "hull", "name": "Клинок", "race": "earth", "fleet": "frigate", "volume": 2500, "slots": { "big": 3, "medium": 1 }, "mul": { "damageK": 1.25 },
+              "power": 80, "cpu": 120, "shield": 1200, "armor": 900, "structure": 900, "needs": [["tech-earth", 1]] },
+            { "id": "hull.f2", "cat": "hull", "name": "Шило", "race": "earth", "fleet": "frigate", "volume": 2500, "slots": { "big": 2, "medium": 2 }, "power": 100, "cpu": 120,
+              "shield": 1000, "armor": 800, "structure": 800, "needs": [["tech-earth", 1]] },
+            { "id": "mod.laser", "cat": "module", "name": "Лазерная пушка", "short": "Лазер", "slot": "big", "damage": 160, "cycle": 4, "range": 15000, "power": 26, "cpu": 24, "needs": [["lasers", 1]] },
+            { "id": "mod.shieldbst", "cat": "module", "name": "Щит-ускоритель", "slot": "medium", "shieldRep": 200, "cycle": 5, "power": 18, "cpu": 28, "needs": [["shield", 1]] },
+            { "id": "mod.armorrep", "cat": "module", "name": "Ремонт брони", "slot": "medium", "armorRep": 300, "cycle": 12, "power": 20, "cpu": 20, "needs": [["armor", 1]] },
+            { "id": "book.lasers", "cat": "book", "name": "Книга: Лазеры", "volume": 1 },
+            { "id": "book.shield", "cat": "book", "name": "Книга: Щиты", "volume": 1 },
+            { "id": "book.armor", "cat": "book", "name": "Книга: Броня", "volume": 1 },
+            { "id": "book.frig", "cat": "book", "name": "Книга: Фрегаты", "volume": 1 },
+            { "id": "book.tech-earth", "cat": "book", "name": "Книга: Техника Земли", "volume": 1 }
+        ],
+        "skill": [
+            { "id": "lasers", "name": "Лазеры" }, { "id": "shield", "name": "Щиты" }, { "id": "armor", "name": "Броня" },
+            { "id": "frig", "name": "Фрегаты" }, { "id": "tech-earth", "name": "Техника Земли", "needs": [["frig", 1]] }
         ],
         "race": [{ "id": "earth", "name": "Земляне", "home": "sys.st1", "hull": "hull.t" }],
         "system": [{ "id": "sys", "name": "Система" }],
-        "belt": [{ "id": "sys.b1", "name": "Пояс", "system": "sys", "ores": { "ore.x": 1 } }]
+        "belt": [{ "id": "sys.b1", "name": "Пояс", "system": "sys", "ores": { "ore.x": 1, "ore.z": 1 } }]
     })
 }
 
@@ -89,6 +113,15 @@ pub fn clans() -> Val {
         { "level": 1, "name": "Мастер", "need": 0, "open": true, "volume": 260, "reward": 100, "min": 15 },
         { "level": 2, "name": "Плавильщик", "need": 1, "open": true, "volume": 380, "reward": 200, "min": 20 },
         { "level": 3, "name": "Старшина", "need": 3, "open": false, "volume": 1230, "reward": 450, "min": 30 }
+    ], "shop": [
+        { "type": "hull.f", "price": 800, "needs": [["frig", 1], ["tech-earth", 1]] },
+        { "type": "hull.f2", "price": 600, "needs": [["frig", 1], ["tech-earth", 1]] },
+        { "type": "mod.laser", "price": 200, "needs": [["lasers", 1]] },
+        { "type": "mod.shieldbst", "price": 150, "needs": [["shield", 1]] },
+        { "type": "mod.armorrep", "price": 150, "needs": [["armor", 1]] },
+        { "type": "book.lasers", "price": 100, "needs": [] }, { "type": "book.shield", "price": 100, "needs": [] },
+        { "type": "book.armor", "price": 100, "needs": [] }, { "type": "book.frig", "price": 100, "needs": [] },
+        { "type": "book.tech-earth", "price": 300, "needs": [] }
     ] }])
 }
 
@@ -137,6 +170,14 @@ impl Mock {
         self.send(Pkt::Event { id: obj, event, data });
     }
     pub fn close(&self, code: u16, reason: &str) { self.cmd(Cmd::Close(code, reason.into())); }
+    /// an object put anew, whole: its class's state as the game would send it (a test's pilot, ship, module)
+    pub fn put(&self, id: u32, class: &str, state: Val) { self.send(add(id, class, state)); }
+}
+
+/// the pilot as Account.enter gives it (a test changes it and puts it anew: Mock::put)
+pub fn pilot_state() -> Val {
+    j!({ "id": "p1", "name": "Стриж", "race": "earth", "system": { "id": "sys", "name": "Система", "celestials": celestials() },
+        "ship": SHIP, "station": Val::Null, "inSpace": true, "clans": { "earth": { "rating": 1.5, "jetons": 40, "n": 2, "declined": 0 } }, "mission": Val::Null })
 }
 
 fn class_id(name: &str) -> u32 { CLASSES.iter().position(|c| c.0 == name).unwrap() as u32 }
@@ -229,8 +270,7 @@ fn answer(class: &str, method: &str, call: u32, args: &Val) -> Vec<Pkt> {
         ("Account", "enter") => {
             let id = s("pilot");
             if id != "p1" { return vec![no(call, "pilot_locked", "pilots.locked", "Пилот ждёт подписки")]; }
-            let pilot = j!({ "id": "p1", "name": "Стриж", "race": "earth", "system": { "id": "sys", "name": "Система", "celestials": celestials() },
-                "ship": SHIP, "station": Val::Null, "inSpace": true, "clans": { "earth": { "rating": 1.5, "jetons": 40, "n": 2, "declined": 0 } }, "mission": Val::Null });
+            let pilot = pilot_state();
             let ship = j!({ "id": "s1", "hull": "hull.t", "name": "Таран", "entity": SHIP_ENTITY, "cargo": CARGO, "modules": [MODULE], "targets": [],
                 "stats": { "cargo": 100, "lockTime": 2, "lockRange": 30000, "maxTargets": 2, "maxSpeed": 300 } });
             let cargo = j!({ "kind": "cargo", "capacity": 100, "items": [{ "id": "i1", "type": "ore.x", "qty": 25 }] });
