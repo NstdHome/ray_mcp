@@ -29,8 +29,8 @@ pub const STATION: u32 = 1;
 pub const BELT: u32 = 2;
 const CLASSES: [(&str, &[&str], &[&str]); 7] = [
     ("Lobby", &["loginGoogle", "loginKey", "loginToken", "register", "setLang"], &["kicked"]),
-    ("Account", &["createKey", "createPilot", "deletePilot", "dropKey", "enter", "leave", "linkGoogle", "unlinkGoogle"], &["changed"]),
-    ("Pilot", &["cheat", "chooseRace", "missionDecline", "missionDone", "missionDrop", "missionTake", "rename"], &["acted", "changed", "notice"]),
+    ("Account", &["createKey", "createPilot", "deletePilot", "dropKey", "enter", "leave", "linkGoogle", "train", "unlinkGoogle"], &["changed"]),
+    ("Pilot", &["cheat", "chooseRace", "missionDecline", "missionDone", "missionDrop", "missionTake", "rename", "trainPay"], &["acted", "changed", "notice"]),
     ("Ship", &["alignTo", "approach", "dock", "keepAtRange", "lock", "moveTo", "orbit", "resync", "setSpeed", "stop", "unlock", "warpTo"], &["changed"]),
     ("Module", &["activate", "deactivate"], &["changed"]),
     ("Inventory", &["move"], &["changed"]),
@@ -277,6 +277,8 @@ fn answer(class: &str, method: &str, call: u32, args: &Val) -> Vec<Pkt> {
             let module = j!({ "type": "mod.drill", "slot": "big", "group": 0, "active": false, "stopping": false, "target": Val::Null, "cycleStart": 0, "cycle": 5 });
             vec![add(PILOT, "Pilot", pilot), add(SHIP, "Ship", ship), add(CARGO, "Inventory", cargo), add(MODULE, "Module", module), ok(call, j!({ "pilot": { "id": "p1", "name": "Стриж" } }))]
         }
+        ("Account", "train") => vec![ok(call, Val::Bool(true))],
+        ("Pilot", "trainPay") => vec![ok(call, j!({ "jetons": 0, "paid": args.get("amount").cloned().unwrap_or(Val::Null), "saved": 0, "opened": false }))],
         ("Ship", "resync") => vec![ok(call, Val::Bool(true))],
         ("Ship", _) | ("Module", _) | ("Station", _) => vec![ok(call, Val::Bool(true))],
         ("Inventory", "move") => vec![ok(call, j!({ "moved": 25 }))],

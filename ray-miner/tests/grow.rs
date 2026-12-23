@@ -109,6 +109,55 @@ async fn it_is_ready_for_the_level_whose_pilot_it_is_and_grows_toward_the_next_a
 }
 
 #[tokio::test]
+async fn the_money_the_growth_does_not_want_goes_for_a_token_while_more_pilots_wait_than_there_are_places() {
+    let (m, c) = world(&Pilot { money: 5000, ..Default::default() }).await;
+    let t = grow::fighter(&c.state(), 1).unwrap();
+    // a miner: nothing to buy — all of it; a fighter from nothing: the four books at 100 and the ship (800 + 150 + 2 × 200) kept
+    // (one look at the state at a time: it is a lock)
+    let spare = |t: Option<&grow::Target>, clan: &str| { let s = c.state(); grow::spare(&s, t, clan) };
+    let books: i64 = { let s = c.state(); t.skills.iter().filter_map(|(k, _)| s.seller(&format!("book.{k}")).map(|(_, w)| w.price)).sum() };
+    assert_eq!((spare(None, "earth"), spare(Some(&t), "earth")), (5000, 5000 - books - 1350));
+    // less than it owes — nothing; the target flown — all of it
+    put(&m, &c, &Pilot { money: 1000, ..Default::default() }, 2).await;
+    assert_eq!(spare(Some(&t), "earth"), 0);
+    put(&m, &c, &Pilot { money: 1000, skills: level1(), hull: "hull.f", fit: FIT.to_vec(), ..Default::default() }, 3).await;
+    assert_eq!(spare(Some(&t), "earth"), 1000);
+    // another clan's money is another clan's
+    assert_eq!(spare(None, "water"), 0);
+}
+
+#[tokio::test]
+async fn a_place_nobody_learns_on_goes_to_the_next_that_waits_and_one_that_learns_is_never_put_off() {
+    let (m, c) = world(&Pilot::default()).await;
+    assert_eq!(c.state().training(), None, "a game without the rule: nothing to share");
+    // who has a place, how many levels each has in the queue
+    let mut mark = 0;
+    let mut put = |on: &[&str], places: i64, queues: [i64; 4]| {
+        mark += 1;
+        let pilots: Vec<Value> = queues.iter().enumerate().map(|(i, q)| json!({ "id": format!("p{}", i + 1), "name": format!("П{}", i + 1), "locked": i == 3, "train": { "queue": q } })).collect();
+        m.put(mock::ACCOUNT, "Account", Val::from(json!({ "id": "a1", "mark": mark, "pilots": pilots, "training": { "on": on, "places": places, "max": 4, "free": 1, "terms": [], "saved": 9000, "price": 24000, "days": 30 } })));
+        mark
+    };
+    let seen = |k: i64| c.wait(move |s| s.account().and_then(|a| a.get("mark")).and_then(Val::as_int) == Some(k), secs(5.0));
+    let all = |_: &ray_client::Learner| true;
+    // p1 learns, p2 and p3 wait (p4 is locked: not counted): short of places, nothing to hand over
+    let k = put(&["p1"], 1, [2, 1, 1, 5]); assert!(seen(k).await);
+    let t = c.state().training().unwrap();
+    assert_eq!((t.short(), t.left(), t.waiting().len(), t.shared(all)), (true, 15000, 2, None));
+    // p1 has learnt it all: its place to p2; only p3 asked for — to p3
+    let k = put(&["p1"], 1, [0, 1, 1, 5]); assert!(seen(k).await);
+    let t = c.state().training().unwrap();
+    assert_eq!((t.shared(all), t.shared(|l| l.id == "p3")), (Some(vec!["p2".to_string()]), Some(vec!["p3".to_string()])));
+    // two places: p2 learns and stays, p3 comes; no one waits then — no token wanted
+    let k = put(&["p2"], 2, [0, 1, 1, 5]); assert!(seen(k).await);
+    let t = c.state().training().unwrap();
+    assert_eq!((t.short(), t.shared(all)), (false, Some(vec!["p2".to_string(), "p3".to_string()])));
+    // all four places open: nothing to save for
+    let k = put(&["p1"], 4, [1, 0, 0, 0]); assert!(seen(k).await);
+    assert!(!c.state().training().unwrap().short());
+}
+
+#[tokio::test]
 async fn its_way_from_nothing_skills_first_then_the_money_then_the_hull_and_its_modules() {
     let (m, c) = world(&Pilot::default()).await;
     let t = grow::fighter(&c.state(), 1).unwrap();

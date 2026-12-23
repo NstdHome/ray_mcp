@@ -1,8 +1,9 @@
 // The bot as a program: ray-miner [--once] [--full 0.5] [--keep 0.7] [--max-seconds 600] [--belt yarilo.b1] [--no-missions]
-//   [--hide 60] [--rest 600] [--fight] [--kinds clear,guard] [--retreat 0.4] [--no-grow]
+//   [--hide 60] [--rest 600] [--fight] [--kinds clear,guard] [--retreat 0.4] [--no-grow] [--no-tokens]
 //   (--fight: its work is the agents' combat missions — it mines and grows the pilot till it flies a fighter's ship;
 //   --kinds: the combat missions it asks for in turn; --retreat: the share of its strength at which it goes to be
-//   repaired; --no-grow: no books, skills, ships or modules bought)
+//   repaired; --no-grow: no books, skills, ships or modules bought;
+//   --no-tokens: no money into the account's saving for a training's token)
 //   (--keep: the share of the drill's range it keeps from the rock; --no-missions: no agents' missions, any ore, home only;
 //   --hide: away from a raid, the seconds it stays docked before it flies again; --rest: no rocks in the belts it may
 //   mine, the seconds it waits docked before it looks again)
@@ -32,6 +33,7 @@ async fn main() {
         rest: opt("--rest").and_then(|s| s.parse::<f64>().ok()).filter(|s| *s >= 0.0).map(std::time::Duration::from_secs_f64).unwrap_or(REST),
         work: if args.iter().any(|a| a == "--fight") { Work::Fight } else { Work::Mine },
         grow: !args.iter().any(|a| a == "--no-grow"),
+        tokens: !args.iter().any(|a| a == "--no-tokens"),
         kinds: opt("--kinds").map(|k| k.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()).unwrap_or_else(|| MinerOptions::default().kinds),
         retreat: opt("--retreat").and_then(|f| f.parse().ok()).unwrap_or(RETREAT),
         pace: 1.0,

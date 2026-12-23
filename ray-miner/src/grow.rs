@@ -15,6 +15,8 @@
 //   ship stays parked there), the modules bought and fitted at each seller's station in turn: no thing is carried
 //   between stations.
 // A miner wants a ship with drills: the one it sits in, else one parked here (boarded).
+// The training is the account's (one pilot of it learns free): while more of its pilots wait to learn than there are
+// places, the clans' money the growth does not want goes into the account's saving for a token (spare): one more learns.
 use ray_client::State;
 use ray_proto::Val;
 
@@ -184,6 +186,38 @@ fn get(s: &State, ty: &str, here: &str) -> Option<Next> {
     else { Next::Go(k.station.clone(), format!("За «{}» — на станцию клана «{}»", s.type_name(ty), k.name)) })
 }
 
+// what it has not got of the target, of each clan's shop: the hull, unless sat in or parked here; the modules neither on
+// it nor in the hangar here
+fn left<'a>(s: &State, t: &'a Target) -> Vec<&'a String> {
+    let on_hull = s.hull() == t.hull;
+    let hangar = |ty: &str| State::units(s.hangar(), ty).max(0) as usize;
+    let mut left: Vec<&String> = Vec::new();
+    if !on_hull && !s.parked().iter().any(|p| p.hull == t.hull) { left.push(&t.hull); }
+    let mut on: Vec<String> = if on_hull { s.fitted() } else { Vec::new() };
+    let mut spare: Vec<(String, usize)> = Vec::new();
+    for ty in &t.fit {
+        if let Some(i) = on.iter().position(|x| x == ty) { on.remove(i); continue; }
+        let used = spare.iter().find(|x| x.0 == *ty).map(|x| x.1).unwrap_or(0);
+        if used < hangar(ty) {
+            match spare.iter_mut().find(|x| x.0 == *ty) { Some(x) => x.1 += 1, None => spare.push((ty.clone(), 1)) }
+            continue;
+        }
+        left.push(ty);
+    }
+    left
+}
+
+/// The clan's money the growth does not want: all of it, less what the target still costs in this clan's shop (its hull
+/// and modules, the books of its skills not open yet). None for a target — a miner: nothing to buy.
+pub fn spare(s: &State, t: Option<&Target>, clan: &str) -> i64 {
+    let price = |ty: &str| s.seller(ty).filter(|(k, _)| k.id == clan).map(|(_, w)| w.price).unwrap_or(0);
+    let owed: i64 = t.map(|t| {
+        let books = t.skills.iter().filter(|(k, l)| s.skill(k) < *l && !s.skill_open(k)).map(|(k, _)| format!("book.{k}")).filter(|b| State::units(s.hangar(), b) == 0).map(|b| price(&b)).sum::<i64>();
+        books + left(s, t).into_iter().map(|ty| price(ty)).sum::<i64>()
+    }).unwrap_or(0);
+    (s.money(clan) - owed).max(0)
+}
+
 /// The fighter's next step toward the target, docked at the station «here» (its key).
 pub fn next(s: &State, t: &Target, here: &str) -> Next {
     if is_pilot(s, t) { return Next::Done; }
@@ -204,24 +238,10 @@ pub fn next(s: &State, t: &Target, here: &str) -> Next {
         if s.queued(&k) < l { return Next::Do(Step::Learn { skill: k, level: l }); }
         waiting.get_or_insert((k, l));
     }
-    // the money for what is still to buy, each clan's own (the hull, unless sat in or parked here; the modules neither
-    // on it nor in the hangar here)
+    // the money for what is still to buy, each clan's own
     let hangar = |ty: &str| State::units(s.hangar(), ty).max(0) as usize;
-    let mut left: Vec<&String> = Vec::new();
-    if !on_hull && !s.parked().iter().any(|p| p.hull == t.hull) { left.push(&t.hull); }
-    let mut on: Vec<String> = if on_hull { s.fitted() } else { Vec::new() };
-    let mut spare: Vec<(String, usize)> = Vec::new();
-    for ty in &t.fit {
-        if let Some(i) = on.iter().position(|x| x == ty) { on.remove(i); continue; }
-        let used = spare.iter().find(|x| x.0 == *ty).map(|x| x.1).unwrap_or(0);
-        if used < hangar(ty) {
-            match spare.iter_mut().find(|x| x.0 == *ty) { Some(x) => x.1 += 1, None => spare.push((ty.clone(), 1)) }
-            continue;
-        }
-        left.push(ty);
-    }
     let mut owed: Vec<(String, i64)> = Vec::new();
-    for ty in &left {
+    for ty in left(s, t) {
         let Some((k, w)) = s.seller(ty) else { return Next::Stuck(format!("«{}» никто не продаёт", s.type_name(ty))) };
         match owed.iter_mut().find(|x| x.0 == k.id) { Some(x) => x.1 += w.price, None => owed.push((k.id, w.price)) }
     }

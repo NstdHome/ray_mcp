@@ -123,6 +123,36 @@ impl Miner {
         Ok(Grown::Work)
     }
 
+    // Docked at a clan's station, its growth's steps made: while more of the account's pilots wait to learn than there are
+    // places (Training::short), this clan's money it does not want itself goes into the saving for a token.
+    pub(crate) async fn save_for_token(&mut self, c: &Client) -> Result<(), Stop> {
+        if !self.o.tokens { return Ok(()); }
+        let (clan, sum, money) = {
+            let s = c.state();
+            let Some(t) = s.training().filter(|t| t.short()) else { return Ok(()) };
+            let Some(k) = s.station_key().and_then(|k| s.clan_at(k)) else { return Ok(()) };
+            let target = if self.o.grow && self.work() == Work::Fight { grow::fighter(&s, grow::aim(&s)) } else { None };
+            let sum = grow::spare(&s, target.as_ref(), &k.id).min(t.left());
+            if sum < 1 { return Ok(()); }
+            (k.id.clone(), sum, k.money_text(sum))
+        };
+        if self.refused.get("жетон").is_some_and(|t| t.elapsed() < self.game(REFUSED_FOR)) { return Ok(()); }
+        match c.call("Pilot", "trainPay", val!({ "clan": clan.as_str(), "amount": sum })).await {
+            Ok(r) => {
+                self.summary.saved += r.get("paid").and_then(Val::as_int).unwrap_or(sum);
+                self.say(if r.get("opened").is_some_and(Val::truthy) { format!("Жетон обучения куплен (внёс {money}): учится на пилота больше") } else { format!("Внёс {money} на жетон обучения аккаунта") });
+                c.sync().await;
+                Ok(())
+            }
+            Err(e) if e.is(ray_client::code::DISCONNECTED) => Err(e.into()),
+            Err(e) => {
+                self.refused.insert("жетон".into(), std::time::Instant::now());
+                self.say(format!("Жетон обучения: не вышло — {}", e.message));
+                Ok(())
+            }
+        }
+    }
+
     // Nothing to work with (the growth stuck, no drills on, not a fighter's ship): the ship with drills parked here
     // boarded; else a wait docked (the growth's no may change), its words said once.
     pub(crate) async fn no_tools(&mut self, c: &Client, why: &str) -> Result<(), Stop> {
@@ -167,6 +197,7 @@ impl Miner {
                 self.unload(c).await?;
                 self.hand_in(c).await?;
                 if self.o.grow { if let Grown::Go(st, why) = self.grow(c).await? { self.go_home(c, &st, why).await?; continue; } }
+                self.save_for_token(c).await?;
                 if !self.fighting(&c.state()) { return Ok(()); }
                 if c.state().mission().is_none() {
                     // the clan whose money its growth wants: its agents' missions

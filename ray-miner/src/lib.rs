@@ -75,6 +75,9 @@ pub struct MinerOptions {
     pub work: Work,
     /// docked, it grows the pilot toward its work's ship (books, skills, the ship, the modules)
     pub grow: bool,
+    /// the clans' money its growth does not want goes into the account's saving for a training's token, while more of the
+    /// account's pilots wait to learn than there are places
+    pub tokens: bool,
     /// the combat missions it asks the agents for, in turn: «clear» (Зачистка), «guard» (Охрана)
     pub kinds: Vec<String>,
     /// the share of its strength at which a fighter goes to be repaired (a station repairs a ship docked there), 0.1…0.9
@@ -83,7 +86,7 @@ pub struct MinerOptions {
 impl Default for MinerOptions {
     fn default() -> MinerOptions {
         MinerOptions { url: "ws://127.0.0.1:8771/ws".into(), key: String::new(), pilot: None, belt: None, full: 0.95, once: false, max: None, lang: None, keep: KEEP, claims: Claims::default(), missions: true, hide: HIDE, rest: REST,
-            pace: 1.0, work: Work::Mine, grow: true, kinds: vec!["clear".into(), "guard".into()], retreat: RETREAT }
+            pace: 1.0, work: Work::Mine, grow: true, tokens: true, kinds: vec!["clear".into(), "guard".into()], retreat: RETREAT }
     }
 }
 
@@ -184,6 +187,8 @@ pub struct Summary {
     pub read: u32,
     pub learnt: u32,
     pub boarded: u32,
+    /// the clans' money paid into the account's saving for a training's token
+    pub saved: i64,
     /// fighting: the combat missions taken and handed in, the pirates its guns hit away (seen gone while it shot them),
     /// the times it went to be repaired, the gates gone through
     pub fights: u32,
@@ -229,6 +234,7 @@ pub fn raids_text(s: &Summary) -> String {
 pub fn work_text(s: &Summary) -> String {
     let mut t = String::new();
     if s.bought + s.read + s.learnt + s.boarded > 0 { t += &format!("; прокачка: куплено {}, книг прочитано {}, уровней в очередь {}, пересел {}", s.bought, s.read, s.learnt, s.boarded); }
+    if s.saved > 0 { t += &format!("; на жетон обучения внесено {}", s.saved); }
     if s.fights > 0 { t += &format!("; боевых заданий взято {}, сдано {}, пиратов сбито {}, уходов чиниться {}, ворот пройдено {}", s.fights, s.fights_done, s.kills, s.retreats, s.gates); }
     t
 }
@@ -753,6 +759,7 @@ impl Miner {
                     self.no_tools(c, "на корабле нет буров").await?;
                     continue;
                 }
+                self.save_for_token(c).await?;
                 if self.fighting(&c.state()) { return Ok(()); }
                 // the next purchase wants a clan's money the pilot lacks: its agents are the ones to work for
                 let earn = { let s = c.state(); if s.mission().is_some() || !self.o.missions || !self.o.grow { None } else { self.earn_at(&s) } };

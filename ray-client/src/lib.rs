@@ -138,6 +138,52 @@ pub struct Thing {
     pub hp: Option<ray_proto::protocol::Hp>,
 }
 
+/// A pilot in the account's training: has it a place, how many levels its queue holds.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Learner {
+    pub id: String,
+    pub name: String,
+    pub on: bool,
+    pub queue: i64,
+    /// waits for the subscription: it can't be chosen
+    pub locked: bool,
+}
+/// Who of the account's pilots learns: so many places at once (one free, one more for each token's term), of max; the
+/// saving for the next token, of its price.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Training {
+    pub places: usize,
+    pub max: usize,
+    pub saved: i64,
+    pub price: i64,
+    pub pilots: Vec<Learner>,
+}
+impl Training {
+    /// the pilots that learn: a place and something in the queue
+    pub fn learning(&self) -> Vec<&Learner> { self.pilots.iter().filter(|p| p.on && p.queue > 0).collect() }
+    /// the pilots whose queue waits for a place
+    pub fn waiting(&self) -> Vec<&Learner> { self.pilots.iter().filter(|p| !p.on && p.queue > 0 && !p.locked).collect() }
+    /// more pilots wait than there are places nobody learns on, and a token would open one: worth saving for
+    pub fn short(&self) -> bool { self.places < self.max && self.waiting().len() > self.places - self.learning().len().min(self.places) }
+    /// what the saving still lacks for a token
+    pub fn left(&self) -> i64 { (self.price - self.saved).max(0) }
+    /// The places nobody learns on given to pilots that wait (the ones asked for, in the account's order): the whole list
+    /// for Account.train; None — nothing to give. A pilot that learns keeps its place: whom the player chose stays.
+    pub fn shared(&self, asked: impl Fn(&Learner) -> bool) -> Option<Vec<String>> {
+        let mut on: Vec<String> = self.learning().iter().map(|p| p.id.clone()).collect();
+        let had = on.len();
+        for p in self.waiting().into_iter().filter(|p| asked(p)) {
+            if on.len() < self.places { on.push(p.id.clone()); }
+        }
+        if on.len() == had { return None; }
+        // (one with a place and nothing to learn keeps it while there is room)
+        for p in self.pilots.iter().filter(|p| p.on && p.queue == 0) {
+            if on.len() < self.places { on.push(p.id.clone()); }
+        }
+        Some(on)
+    }
+}
+
 /// A clan of the game (HELLO info.clans): its agents sit at its station — a mission is taken and handed in there, the
 /// clan pays in its own money (`money` — its words: one, a few, many, the plural: «слиток», «слитка», «слитков», «слитки»),
 /// spent in its shop only (Pilot.shopBuy, docked there).
@@ -523,6 +569,24 @@ impl State {
     pub fn is_locked(&self, id: Id) -> bool { self.targets().iter().any(|&(t, l)| t == id && l) }
     /// the account's pilots (up to 20: 3 free, the rest with a subscription; the ones waiting are locked)
     pub fn pilots(&self) -> Vec<Val> { self.account().and_then(|a| a.get("pilots")).and_then(Val::as_list).map(<[Val]>::to_vec).unwrap_or_default() }
+    /// the account's training (None — a game without the rule: every pilot learns)
+    pub fn training(&self) -> Option<Training> {
+        let t = self.account()?.get("training")?;
+        let n = |k: &str| t.get(k).and_then(Val::as_f64).unwrap_or(0.0);
+        let places = n("places") as usize;
+        let on: Vec<String> = t.get("on")?.as_list()?.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
+        let pilots = self.pilots().iter().map(|p| {
+            let s = |k: &str| p.get(k).and_then(Val::as_str).unwrap_or("").to_string();
+            Learner {
+                id: s("id"),
+                name: s("name"),
+                on: on.iter().take(places).any(|x| *x == s("id")),
+                queue: p.get("train").and_then(|x| x.get("queue")).and_then(Val::as_int).unwrap_or(0),
+                locked: p.get("locked").is_some_and(Val::truthy),
+            }
+        }).collect();
+        Some(Training { places, max: n("max") as usize, saved: n("saved") as i64, price: n("price") as i64, pilots })
+    }
     /// units of an item's type in an inventory
     pub fn units(inv: Option<&Obj>, ty: &str) -> i64 { State::items(inv).iter().filter(|(_, t, _)| t == ty).map(|i| i.2).sum() }
 

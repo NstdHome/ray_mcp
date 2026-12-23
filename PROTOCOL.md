@@ -183,14 +183,14 @@ A5 01                           id = 165
 ```json
 [{"name":"Lobby","rpc":["loginGoogle","loginKey","loginToken","register","setLang"],"events":["kicked"]},
  {"name":"Pilot","rpc":["cheat","chooseRace","insure","missionDecline","missionDone","missionDrop","missionTake",
-   "queueAdd","queueClear","queueMove","queueRemove","readBook","rename","setAttrs","setFace","shopBuy"],
+   "queueAdd","queueClear","queueMove","queueRemove","readBook","rename","setAttrs","setFace","shopBuy","trainPay"],
    "events":["acted","changed","notice"]},
  {"name":"Ship","rpc":["alignTo","approach","dock","fit","gate","group","keepAtRange","lock","loot","moveTo","orbit",
    "resync","setSpeed","stop","unfit","unlock","warpTo","wreck"],"events":["changed"]},
  {"name":"Module","rpc":["activate","deactivate"],"events":["changed"]},
  {"name":"Inventory","rpc":["move"],"events":["changed"]},
  {"name":"Station","rpc":["board","undock"],"events":["changed"]},
- {"name":"Account","rpc":["createKey","createPilot","deletePilot","dropKey","enter","leave","linkGoogle","unlinkGoogle"],"events":["changed"]}]
+ {"name":"Account","rpc":["createKey","createPilot","deletePilot","dropKey","enter","leave","linkGoogle","train","unlinkGoogle"],"events":["changed"]}]
 ```
 
 Списки `rpc` и `events` отсортированы; по сети метод — **номер в `rpc` его класса** (`method` в CALL), событие —
@@ -343,7 +343,13 @@ A5 01                           id = 165
              where,                      // «Литейня Долы» или «в космосе · Ярило»
              online, links: [{kind: "player"} | {kind: "bot", name}],
              doing: { act: "dock" | "warp" | "mine" | "fly" | "idle", hold: [м³ в трюме, м³ вмещает] } | null,   // только в игре
+             train: { on, till, skill, level, queue, end },   // учёба: есть ли место, до какого времени (null — без срока),
+                                         // что учит или ждёт учить, сколько уровней в очереди, когда очередь кончится
              locked }],                  // сверх бесплатных без подписки: пилот ждёт, войти нельзя
+  training: { on: [id],                  // кто выбран учиться, по порядку
+              places, max: 4, free: 1,   // сколько учатся сразу сейчас, всего можно, из них бесплатно
+              terms: [мс],               // до какого времени открыты места по жетонам
+              saved, price, days },      // накоплено на жетон, его цена в деньгах кланов, срок в днях
   max: 20, free: 3, limit,               // мест всего, без подписки, доступно сейчас
   sub: {until} | null,                   // подписка до
   last,                                  // id последнего пилота
@@ -358,6 +364,7 @@ A5 01                           id = 165
 
 | Метод | Аргументы | Результат | Ошибки | Боту |
 |---|---|---|---|---|
+| `train` | `{pilots: [id]}` — кто учится, весь список | `training`, как в состоянии | `no_pilot`, `pilot_locked`, `no_training` | да |
 | `enter` | `{pilot}` | `{pilot: {id, name}}` | `no_pilot`, `pilot_locked` | да |
 | `leave` | — | `true` | — | да |
 | `createPilot` | `{race?, own?, face?}` | `{pilot: карточка}` | `pilots_full`, `register_limit`, ошибки расы и портрета | `key_denied` |
@@ -367,10 +374,15 @@ A5 01                           id = 165
 | `linkGoogle` | `{credential}` | ответ приходит после проверки Google | ошибки `google_*` | `key_denied` |
 | `unlinkGoogle` | — | `true` | — | `key_denied` |
 
+Учится **один пилот аккаунта** — бесплатно и всегда; ещё три места открывают жетоны, каждый на `training.days` дней.
+Очереди остальных ждут с набранными очками; место можно передать в любой момент. Место пусто или его пилоту нечего
+учить — его займёт пилот, которому поставят навык в очередь (`queueAdd`). Больше пилотов, чем мест, в `train` не
+принимают (`no_training`).
+
 `enter` другим пилотом сначала выходит из прежнего (его объекты получают REMOVE). Вышедший пилот остаётся в игре,
 пока им управляют другие соединения, а без них ждёт 2 минуты (раздел 11).
 
-Событие `changed` — карточки пилотов (кто онлайн, `links`, `doing` — не чаще раза в 3 с), ключи, подписка.
+Событие `changed` — карточки пилотов (кто онлайн, `links`, `doing` — не чаще раза в 3 с), ключи, подписка, обучение.
 
 ### Pilot
 
@@ -386,6 +398,7 @@ A5 01                           id = 165
   inSpace,                        // true — в космосе
   cheats,                         // разрешены ли читы на этом сервере
   attrs, own, free, respecAt, skills, part, queue, trainAt, recent, books, now,   // атрибуты и навыки
+  trains, trainTill,              // учится ли сейчас (место обучения аккаунта) и до какого времени (null — без срока)
   clans, mission,                 // кланы и задание агента (mission.site — бой на месте задания, раздел 4)
   places }                        // метки мест заданий, известные пилоту: [{id, kind, level, sys, pos, mine}]
 ```
@@ -407,6 +420,7 @@ A5 01                           id = 165
 | `missionDone` | — | `{jetons, rating}` |
 | `missionDrop` | — | `{rating}` |
 | `shopBuy` | `{clan, type, qty?}` | `{jetons}` |
+| `trainPay` | `{clan, amount?}` — на станции клана: его деньги в общее накопление аккаунта на жетон обучения (без `amount` — сколько есть и нужно); набралась цена — жетон работает сразу | `{jetons, paid, saved, opened}` |
 | `insure` | `{ship?}` — на станции: корабль, в котором сидит (или стоящий здесь), у клана, что продаёт корпус | страховка |
 
 События:
@@ -844,6 +858,7 @@ h = 0x811C9DC5
 | `no_key`, `keys_full` | нет такого ключа; ключей уже 5 |
 | `no_pilot`, `pilots_full` | нет такого пилота в аккаунте; мест больше нет (3 без подписки, 20 с ней) |
 | `pilot_locked` | пилот сверх бесплатных, а подписки нет: он ждёт |
+| `no_training` | в `train` больше пилотов, чем открытых мест обучения |
 | `bad_name`, `name_taken` | имя пилота не годится или не совпало при удалении; имя занято |
 | `bad_race`, `race_locked`, `race_chosen`, `bad_face` | раса и портрет |
 | `docked` | корабль на станции, а действие — для космоса |

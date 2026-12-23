@@ -126,6 +126,7 @@ pub mod err {
     pub const NOT_SOLD: &str = "not_sold";
     pub const INSURE: &str = "insure"; // a ship not to be insured: a rookie one, one nobody sells, one insured already
     pub const NO_JETONS: &str = "no_jetons";
+    pub const NO_TRAINING: &str = "no_training"; // every training place of the account is taken: a token opens one more
 }
 
 /// A class of network objects as the client learns it.
