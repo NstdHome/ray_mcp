@@ -336,9 +336,10 @@ pub struct Parked {
 /// the distance between surfaces (what the game's ranges are measured by)
 pub fn surface(a: V3, ar: f64, b: V3, br: f64) -> f64 { (dist(a, b) - ar - br).max(0.0) }
 
-// a ship in the view as a thing
-fn ship_thing(s: &MShip) -> Thing {
-    Thing { id: s.craft.id, key: s.craft.id.to_string(), kind: "ship".into(), name: s.name.clone(), pos: s.craft.pos, radius: s.craft.radius, qty: 0, hull: s.hull.clone(), ore: String::new(), hp: Some(s.hp) }
+// a ship in the view as a thing (one with no name of its own — a clan's miner — goes by its hull's)
+fn ship_thing(st: &State, s: &MShip) -> Thing {
+    let name = if s.name.is_empty() { st.type_name(&s.hull) } else { s.name.clone() };
+    Thing { id: s.craft.id, key: s.craft.id.to_string(), kind: "ship".into(), name, pos: s.craft.pos, radius: s.craft.radius, qty: 0, hull: s.hull.clone(), ore: String::new(), hp: Some(s.hp) }
 }
 
 /// What the connection knows.
@@ -438,7 +439,7 @@ impl State {
     /// what the pilot knows near it: ships, asteroids and wrecks within the grid (not the far ones), and the celestials
     pub fn things(&self) -> Vec<Thing> {
         let m = &self.mirror;
-        let mut out: Vec<Thing> = m.ships.iter().filter(|s| !s.far).map(ship_thing).collect();
+        let mut out: Vec<Thing> = m.ships.iter().filter(|s| !s.far).map(|s| ship_thing(self, s)).collect();
         out.extend(m.rocks.values().filter(|r| !r.far).map(|r| Thing {
             id: r.id, key: r.id.to_string(), kind: "asteroid".into(), name: r.name.clone(), pos: r.pos, radius: r.radius, qty: r.qty, hull: String::new(), ore: r.ty.clone(), hp: None,
         }));
@@ -535,7 +536,7 @@ impl State {
     // the other ships in the view whose modules at work aim at the own ship and are of a type that passes
     fn aiming(&self, at_me: impl Fn(&str) -> bool) -> Vec<Thing> {
         let Some(me) = self.me() else { return Vec::new() };
-        self.mirror.ships.iter().filter(|s| s.craft.id != me && s.fx.iter().any(|f| f.target == Some(me) && at_me(&f.ty))).map(ship_thing).collect()
+        self.mirror.ships.iter().filter(|s| s.craft.id != me && s.fx.iter().any(|f| f.target == Some(me) && at_me(&f.ty))).map(|s| ship_thing(self, s)).collect()
     }
     /// the ships hitting the own one now: a weapon or a scrambler of theirs at work aims at it (pirates, or a pilot)
     pub fn attackers(&self) -> Vec<Thing> { self.aiming(|ty| self.harms(ty)) }
@@ -802,7 +803,7 @@ enum Wire {
 pub struct Options {
     /// the address the connection says it comes from (X-Forwarded-For, as the portal passes it on; the server's tests)
     pub from: Option<String>,
-    /// the language of the server's words: ru, en (?lang=)
+    /// the language of the server's words, the content's names among them: ru, en, es, pt (?lang=; none — ru)
     pub lang: Option<String>,
     /// calls a second the client allows itself (the server refuses what is over 30)
     pub calls_per_second: u32,

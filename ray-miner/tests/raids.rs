@@ -35,14 +35,16 @@ async fn the_client_knows_the_pirates_in_sight_the_ships_hitting_its_own_and_the
         ship(3001, "Налётчик", "npc.raider", &[("npc.gun", me)]),
         ship(3002, "Резак", "npc.raider", &[("mod.scram", me)]),
         ship(3003, "Ловчий", "npc.raider", &[("npc.gun", 3004)]),
-        ship(3004, "Сосед", "hull.t", &[("mod.drill", mock::ROCK)])], ..Default::default() });
-    assert!(c.wait(|s| s.in_space() && s.things().iter().filter(|t| t.kind == "ship").count() == 5, secs(5.0)).await);
+        ship(3004, "Сосед", "hull.t", &[("mod.drill", mock::ROCK)]),
+        ship(3005, "", "hull.t", &[])], ..Default::default() });
+    assert!(c.wait(|s| s.in_space() && s.things().iter().filter(|t| t.kind == "ship").count() == 6, secs(5.0)).await);
     let s = c.state();
     let names = |v: Vec<ray_client::Thing>| { let mut n: Vec<String> = v.into_iter().map(|t| t.name).collect(); n.sort(); n };
     assert_eq!(names(s.pirates()), ["Ловчий", "Налётчик", "Резак"], "the hulls of npc");
     assert_eq!(names(s.attackers()), ["Налётчик", "Резак"], "a gun and a scrambler at the own ship; a drill is no harm, a gun at another ship not ours");
     assert_eq!(s.held_by().map(|t| t.name), Some("Резак".into()));
     assert!(s.is_pirate("npc.raider") && !s.is_pirate("hull.t"));
+    assert_eq!(s.thing("3005").map(|t| t.name), Some(s.type_name("hull.t")), "a clan's miner has no name of its own: its hull's");
 }
 
 #[tokio::test]
@@ -61,7 +63,7 @@ async fn a_raid_cuts_the_step_it_flies_to_its_station_held_it_waits_the_scramble
     // at its rock: it waits to be near it (the stand-in never moves the ship) — the raid comes
     assert!(until(|| m.called("Ship.keepAtRange"), 5).await, "{:?}", m.calls());
     assert_eq!(docks(), 0);
-    m.event(mock::PILOT, "Pilot", "notice", val!({ "key": "notice.raid", "args": { "who": Val::List(vec![Val::from("Налётчик")]) }, "text": "Пираты варпают к вам: Налётчик" }));
+    m.event(mock::PILOT, "Pilot", "notice", val!({ "key": "notice.raid", "args": { "who": Val::List(vec![val!({ "key": "type.npc.raider.name", "args": {} })]) }, "text": "Пираты варпают к вам: Налётчик" }));
     assert!(until(|| docks() == 1, 5).await, "it flies off at once: {:?}", m.calls());
     let dock = m.calls().into_iter().find(|(c, _)| c == "Ship.dock").unwrap().1;
     assert_eq!(dock.get("station").and_then(Val::as_int), Some(mock::STATION as i64), "to the station it unloads at (home)");

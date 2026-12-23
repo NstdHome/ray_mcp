@@ -8,8 +8,8 @@
 > each of them) or fly one ship by hand; `ray-miner` is an example mining bot, a program and a library; `ray-proto-wasm` is the protocol and the flight compiled to WebAssembly, the npm
 > package `ray-proto` for bots in JavaScript. [PROTOCOL.md](PROTOCOL.md) describes the protocol in enough detail to
 > write a client from scratch in any language. Set `RAY_URL` (default `ws://127.0.0.1:8771/ws`; on a site
-> `wss://<site>/ws`) and `RAY_KEY` (an API key from the game's *Профиль → Ключи API*); `RAY_LANG=en` makes the game's
-> own messages English. Docs and logs are in Russian, code identifiers in English. MIT license.
+> `wss://<site>/ws`) and `RAY_KEY` (an API key from the game's *Профиль → Ключи API*); `RAY_LANG=en` (or `es`, `pt`)
+> puts the game's own messages and names in that language. Docs and logs are in Russian, code identifiers in English. MIT license.
 
 Всё, чтобы в «Луче» летал не только сам игрок: протокол игры и полёт кораблей на Rust, клиент для ботов, MCP-сервер,
 через который корабль пилота становится набором инструментов для ИИ, пример бота-шахтёра и npm-пакет для ботов на
@@ -61,7 +61,7 @@ cargo build --release
 | `RAY_URL` | адрес игры: `wss://САЙТ_ИГРЫ/ws`, где `САЙТ_ИГРЫ` — сайт, на котором вы играете | `ws://127.0.0.1:8771/ws` |
 | `RAY_KEY` | ключ API, `ray_…` | — (обязателен) |
 | `RAY_PILOT` | каким пилотом летать: имя или id | первый пилот, который не ждёт подписки |
-| `RAY_LANG` | язык сообщений игры: `ru` или `en` | `ru` |
+| `RAY_LANG` | язык сообщений и названий игры: `ru`, `en`, `es`, `pt` | `ru` |
 | `RAY_ORDERS` | только `ray-mcp`: файл, где хранить приказы командира; после перезапуска они отдаются снова | — (приказы живут до выхода) |
 | `RAY_PACE` | только `ray-mcp`: во сколько раз быстрее идёт мир (симуляция) | `1` |
 | `RAY_BELT` | только шахтёр: пояс астероидов, ключ (`yarilo.b1`) или название | ближайший с астероидами |
@@ -114,7 +114,8 @@ claude mcp add ray -e RAY_URL=wss://САЙТ_ИГРЫ/ws -e RAY_KEY=ray_ВАШ_�
 - К игре подключается при первом вызове инструмента и заново — если связь пропала. Входит по ключу пилотом
   `RAY_PILOT`.
 - Нет ключа — инструмент отвечает ошибкой с подсказкой, где его взять; сам сервер продолжает работать.
-- Инструменты отвечают по-русски; `RAY_LANG=en` переводит на английский только слова самой игры (ошибки и сообщения).
+- Инструменты отвечают по-русски; `RAY_LANG=en` (`es`, `pt`) переводит только слова самой игры: ошибки, сообщения и
+  названия вещей.
 - Свой журнал пишет в stderr с меткой `[ray-mcp]`; stdout занят протоколом MCP.
 - Отказ игры (цель далеко, корабль в варпе…) приходит ответом инструмента с причиной — по нему агент решает, что делать
   дальше.

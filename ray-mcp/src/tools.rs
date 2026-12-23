@@ -187,7 +187,14 @@ impl ShipTools {
     fn describe(s: &State, t: &Thing) -> String {
         match t.kind.as_str() {
             "asteroid" => format!("астероид «{}», {} ед.", t.name, int(t.qty as f64)),
-            "ship" => format!("корабль «{}» пилота {}{}", s.type_name(&t.hull), t.name, t.hp.map(hp_text).unwrap_or_default()),
+            // (a pilot's by its name; the world's own have none: a pirate, a mission's building, a clan's miner)
+            "ship" => {
+                let (hull, hp) = (s.type_name(&t.hull), t.hp.map(hp_text).unwrap_or_default());
+                if s.is_pirate(&t.hull) { format!("пиратский корабль «{hull}»{hp}") }
+                else if s.is_building(&t.hull) { format!("постройка «{hull}»{hp}") }
+                else if t.name == hull { format!("корабль клана «{hull}»{hp}") }
+                else { format!("корабль «{hull}» пилота {}{hp}", t.name) }
+            }
             "wreck" => format!("обломки «{}» пилота {}", s.type_name(&t.hull), t.name),
             k => format!("{} «{}»", kind_word(k), t.name),
         }
