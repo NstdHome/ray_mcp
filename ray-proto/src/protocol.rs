@@ -28,8 +28,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 // asteroid's radius as it shrinks while mined (Upd); 5: ships can be lost — a ship's strength (Entity::Ship hp, the part
 // hp: its shield, armour and structure, each a share of its whole), a lost ship's wreck (Entity::Wreck)
 pub const PROTOCOL_VERSION: i64 = 5;
-// A client says its version in the socket's address (/ws?v=4; none — 1, the JSON clients of before). Another version is
-// accepted and closed at once with this code, the reason a message — {"key":"net.version","args":{"server":4,"client":1}}:
+// A client says its version in the socket's address (/ws?v=5; none — 1, the JSON clients of before). Another version is
+// accepted and closed at once with this code, the reason a message — {"key":"net.version","args":{"server":5,"client":1}}:
 // a client of any age reads a close frame, and the key says what to do (a browser renders it, a bot shows it).
 pub const VERSION_PARAM: &str = "v";
 pub const CLOSE_VERSION: u16 = 4003;
@@ -408,6 +408,24 @@ mod tests {
             p => panic!("{p:?}"),
         }
         assert_eq!(view_bytes(&View { hp: vec![ShipHp { id: 1002, hp: [0.5, 1.0, 1.0] }], ..Default::default() }).len(), 1 + 1 + 1 + 2 + 12, "a hit: a dozen bytes and its ship's id");
+    }
+
+    #[test]
+    fn the_description_is_of_this_version() {
+        // PROTOCOL.md is what a client in another language is written by: with an older version in its examples that
+        // client is closed with 4003, without a part's row it cannot read the view
+        let doc = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../PROTOCOL.md")).expect("PROTOCOL.md");
+        let v = PROTOCOL_VERSION;
+        for s in [format!("Версия протокола — **{v}**"), format!("Нынешняя версия — **{v}**"), format!("\"server\":{v},"), format!("\"version\":{v},")] {
+            assert!(doc.contains(&s), "PROTOCOL.md has no «{s}»");
+        }
+        for (at, _) in doc.match_indices("v=") {
+            let n: String = doc[at + 2..].chars().take_while(char::is_ascii_digit).collect();
+            assert!(n.is_empty() || n == v.to_string(), "PROTOCOL.md: v={n}, the version is {v}");
+        }
+        for (i, part) in ["reset", "gone", "mv", "remove", "add", "key", "upd", "sum", "fx", "hp"].iter().enumerate() {
+            assert!(doc.contains(&format!("| {i} | `{part}` |")), "PROTOCOL.md: no part {i} «{part}»");
+        }
     }
 
     #[test]

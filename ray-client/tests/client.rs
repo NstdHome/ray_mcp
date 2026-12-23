@@ -4,7 +4,7 @@
 // for the view anew), and says plainly when it is refused: an old version, a bad key, a connection gone.
 use ray_client::mock::{self, Mock};
 use ray_client::protocol::{Turn, View, PROTOCOL_VERSION};
-use ray_client::{secs, Client};
+use ray_client::{secs, Client, Options};
 use ray_proto::motion::{Mode, Nav};
 use ray_proto::Val;
 
@@ -44,6 +44,20 @@ async fn it_says_its_version_signs_in_by_key_and_enters_a_pilot_by_name() {
     assert_eq!(s.type_name("mod.drill"), "Бур");
     assert_eq!(s.home_station().map(|h| h.key), Some("sys.st1".into()));
     assert_eq!(s.celestial("sys.b1").map(|b| b.id), Some(mock::BELT));
+}
+
+#[tokio::test]
+async fn it_is_connected_once_the_lobby_is_here_not_at_hello() {
+    // the server sends HELLO and the Lobby in two packets; the login is the Lobby's call, so a client let go between the
+    // two would be told «no such object» by itself
+    let m = Mock::start_late(std::time::Duration::from_millis(300)).await;
+    let c = Client::connect(&m.url).await.expect("connect");
+    assert!(c.state().lobby().is_some());
+    c.login_key(mock::KEY, None).await.expect("the key");
+    // the Lobby never comes: said as no connection, not a client that can do nothing
+    let m = Mock::start_late(secs(30.0)).await;
+    let e = Client::connect_with(&m.url, Options { connect_timeout: secs(0.3), ..Options::default() }).await.err().expect("no lobby");
+    assert_eq!(e.code, "offline");
 }
 
 #[tokio::test]

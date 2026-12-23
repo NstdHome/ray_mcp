@@ -15,6 +15,7 @@ use ray_proto::motion::{Nav, Rules, Target};
 use ray_proto::protocol::{version_asked, version_refusal, ClassSchema, Entity, Motion, Pkt, View, CLOSE_VERSION, PROTOCOL_VERSION};
 use ray_proto::val::Val;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
@@ -161,7 +162,9 @@ pub fn rock_entity() -> Entity {
 }
 
 impl Mock {
-    pub async fn start() -> Mock {
+    pub async fn start() -> Mock { Mock::start_late(Duration::ZERO).await }
+    /// a game slow to its second packet: the Lobby comes this long after HELLO, as it may from a loaded machine
+    pub async fn start_late(lobby: Duration) -> Mock {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
         let url = format!("ws://{}/ws", listener.local_addr().unwrap());
         let m = Mock { url, cmd: Arc::default(), calls: Arc::default(), queries: Arc::default() };
@@ -170,7 +173,7 @@ impl Mock {
             while let Ok((stream, _)) = listener.accept().await {
                 let (tx, rx) = mpsc::unbounded_channel();
                 cmd.lock().unwrap().push(tx);
-                tokio::spawn(serve(stream, rx, calls.clone(), queries.clone()));
+                tokio::spawn(serve(stream, rx, calls.clone(), queries.clone(), lobby));
             }
         });
         m
@@ -204,7 +207,7 @@ fn add(id: u32, class: &str, state: Val) -> Pkt { Pkt::Add { id, class: class_id
 fn ok(call: u32, value: Val) -> Pkt { Pkt::Result { call, ok: true, value } }
 fn no(call: u32, code: &str, key: &str, message: &str) -> Pkt { Pkt::Result { call, ok: false, value: j!({ "code": code, "key": key, "args": {}, "message": message }) } }
 
-async fn serve(stream: tokio::net::TcpStream, mut rx: mpsc::UnboundedReceiver<Cmd>, calls: Arc<Mutex<Vec<(String, Val)>>>, queries: Arc<Mutex<Vec<String>>>) {
+async fn serve(stream: tokio::net::TcpStream, mut rx: mpsc::UnboundedReceiver<Cmd>, calls: Arc<Mutex<Vec<(String, Val)>>>, queries: Arc<Mutex<Vec<String>>>, late: Duration) {
     let mut query = String::new();
     let Ok(ws) = tokio_tungstenite::accept_hdr_async(stream, |req: &Request, res: Response| {
         query = req.uri().query().unwrap_or("").to_string();
@@ -224,7 +227,9 @@ async fn serve(stream: tokio::net::TcpStream, mut rx: mpsc::UnboundedReceiver<Cm
     }
     let schema: Vec<ClassSchema> = CLASSES.iter().map(|(n, r, e)| ClassSchema { name: n.to_string(), rpc: r.iter().map(|x| x.to_string()).collect(), events: e.iter().map(|x| x.to_string()).collect() }).collect();
     let info = j!({ "version": PROTOCOL_VERSION, "tick": 1, "time": 0, "google": Val::Null, "langs": ["ru", "en"], "lang": "ru", "content": content(), "clans": clans() });
-    let mut out = vec![send(&Pkt::Hello { schema, info }), send(&add(LOBBY, "Lobby", Val::map()))];
+    if sink.send(send(&Pkt::Hello { schema, info })).await.is_err() { return; }
+    if !late.is_zero() { tokio::time::sleep(late).await; }
+    let mut out = vec![send(&add(LOBBY, "Lobby", Val::map()))];
     // the mock's own mirror: the check sums a server would send
     let r = rules();
     let mut mirror = Mirror::new(Rules::from_setting(|k| r.get(k).and_then(Val::as_f64)));

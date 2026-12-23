@@ -316,7 +316,7 @@ const P = require('ray-proto');      // в ES-модуле: import P from 'ray-p
 | Функция | Что |
 |---|---|
 | `constants()` | JSON-строка: `PROTOCOL_VERSION`, `CLOSE_VERSION`, номера пакетов `Pkt` (`HELLO` 0 … `PONG` 8) |
-| `withVersion(url)` | адрес с версией протокола: `…/ws?v=4` |
+| `withVersion(url)` | адрес с версией протокола: `…/ws?v=5` |
 | `decode(frame)` | кадр (`Uint8Array`) → JSON-строка пакета: `[0, schema, info]`, `[1, id, class, state]`, `[2, id]`, `[3, id, event, data]`, `[5, call, ok (0/1), value]`, `[6, tick, view]`, `[8, n]` |
 | `encodeCall(call, obj, method, argsJson)` | кадр вызова; `args` — JSON-строка |
 | `encodePing(n)`, `encodePong(n)` | кадры PING и PONG |
@@ -412,7 +412,7 @@ use ray_client::{secs, val, CallError, Client};
 async fn main() -> Result<(), CallError> {
     let url = std::env::var("RAY_URL").unwrap_or_else(|_| "ws://127.0.0.1:8771/ws".into());
     let key = std::env::var("RAY_KEY").expect("нужен RAY_KEY");
-    let c = Client::connect(&url).await?;              // версия протокола (?v=4) добавится сама
+    let c = Client::connect(&url).await?;              // версия протокола (?v=5) добавится сама
     c.login_key(&key, None).await?;
     c.enter(None).await?;                              // пилот по имени или id; None — первый, кто не ждёт подписки
     if c.state().docked() {

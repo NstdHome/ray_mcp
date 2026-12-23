@@ -4,7 +4,7 @@
 // Everything of the game's content a bot needs (ships, modules, ores, races, the rules of flight) comes from the server
 // in HELLO; the game's messages come in words already (in the language asked: ?lang=en); nothing of the game is built in.
 //
-//   let c = Client::connect("ws://127.0.0.1:8771/ws").await?;      // the protocol's version goes along (?v=3)
+//   let c = Client::connect("ws://127.0.0.1:8771/ws").await?;      // the protocol's version goes along (?v=5)
 //   c.login_key("ray_…", None).await?;                             // a bot: an API key (Профиль → Ключи API)
 //   c.enter(Some("Стриж-137")).await?;                             // a pilot by name or id; None — the first one free
 //   c.call("Station", "undock", val!({})).await?;
@@ -926,9 +926,10 @@ impl Client {
             ch.notify_waiters();
         });
         let c = Client { state, out, changed, sent: Arc::default(), opts };
-        c.wait(|s| !s.schema.is_empty() || s.closed.is_some(), c.opts.connect_timeout).await;
-        let closed = c.state().closed.clone();
-        if c.state().schema.is_empty() {
+        // connected once the Lobby is here: it comes in a packet of its own after HELLO, and the login is its call
+        c.wait(|s| s.lobby().is_some() || s.closed.is_some(), c.opts.connect_timeout).await;
+        let (closed, hello, lobby) = { let s = c.state(); (s.closed.clone(), !s.schema.is_empty(), s.lobby().is_some()) };
+        if !lobby {
             c.close();
             return Err(match closed {
                 // another version of the protocol: the server said so as it closed
@@ -939,7 +940,7 @@ impl Client {
                     CallError { code: code::VERSION.into(), key: key.clone(), message: message.clone(), value: val!({ "code": code::VERSION, "key": key, "args": args, "message": message }) }
                 }
                 Some((code, reason)) => offline(format!("закрыто ({code} {reason})")),
-                None => offline("нет HELLO".into()),
+                None => offline(if hello { "нет объекта Lobby" } else { "нет HELLO" }.into()),
             });
         }
         let pinger = c.clone();
