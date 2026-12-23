@@ -184,6 +184,18 @@ impl Training {
     }
 }
 
+/// What the player lets the API key do (Account.rights; the server holds the bot to it, refusing with key_limit): buy in
+/// the clans' shops and insure, pay for a training's token, spend so much of the clans' money a day (all its pilots
+/// together; spent — today's), fly no lower than a security.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rights {
+    pub buy: bool,
+    pub token: bool,
+    pub day: Option<i64>,
+    pub safe: Option<f64>,
+    pub spent: i64,
+}
+
 /// A clan of the game (HELLO info.clans): its agents sit at its station — a mission is taken and handed in there, the
 /// clan pays in its own money (`money` — its words: one, a few, many, the plural: «слиток», «слитка», «слитков», «слитки»),
 /// spent in its shop only (Pilot.shopBuy, docked there).
@@ -388,10 +400,10 @@ impl State {
     pub fn content(&self, table: &str) -> &[Val] { self.info.get("content").and_then(|c| c.get(table)).and_then(Val::as_list).unwrap_or(&[]) }
     /// an item's type from the content: volume, a drill's yield and range, a hull's cargo…
     pub fn type_of(&self, id: &str) -> Option<&Val> { self.content("type").iter().find(|t| t.get("id").and_then(Val::as_str) == Some(id)) }
-    /// a skill's name (its book's: the books are the content's types «book.<skill>»)
+    /// a skill's name (the content's skills; not there — its book's: the types «book.<skill>»)
     pub fn skill_name(&self, id: &str) -> String {
         let book = format!("book.{id}");
-        self.type_of(&book).and_then(|t| t.get("name")).and_then(Val::as_str).map(str::to_string).unwrap_or_else(|| id.to_string())
+        self.content("skill").iter().find(|k| k.get("id").and_then(Val::as_str) == Some(id)).filter(|k| k.get("name").is_some()).or_else(|| self.type_of(&book)).and_then(|t| t.get("name")).and_then(Val::as_str).map(str::to_string).unwrap_or_else(|| id.to_string())
     }
     pub fn type_name(&self, id: &str) -> String {
         let t = self.type_of(id);
@@ -586,6 +598,21 @@ impl State {
             }
         }).collect();
         Some(Training { places, max: n("max") as usize, saved: n("saved") as i64, price: n("price") as i64, pilots })
+    }
+    /// what the key may do (None — everything: a key without rights, or the player's own connection)
+    pub fn rights(&self) -> Option<Rights> {
+        let r = self.account()?.get("rights").filter(|r| matches!(r, Val::Map(_)))?;
+        let on = |k: &str| r.get(k).is_some_and(Val::truthy);
+        Some(Rights { buy: on("buy"), token: on("token"), day: r.get("day").and_then(Val::as_int), safe: r.get("safe").and_then(Val::as_f64), spent: r.get("spent").and_then(Val::as_int).unwrap_or(0) })
+    }
+    /// a belt the key may fly to: its security no lower than the key's limit (the belt's own, else its system's; not
+    /// known — allowed: the server says)
+    pub fn belt_allowed(&self, key: &str) -> bool {
+        let Some(safe) = self.rights().and_then(|r| r.safe) else { return true };
+        let row = |table: &str, id: &str| self.content(table).iter().find(|b| b.get("id").and_then(Val::as_str) == Some(id));
+        let sec = |v: &Val| v.get("security").and_then(Val::as_f64);
+        let belt = row("belt", key);
+        belt.and_then(sec).or_else(|| belt.and_then(|b| row("system", b.get("system").and_then(Val::as_str)?)).and_then(sec)).is_none_or(|x| x >= safe - 1e-9)
     }
     /// units of an item's type in an inventory
     pub fn units(inv: Option<&Obj>, ty: &str) -> i64 { State::items(inv).iter().filter(|(_, t, _)| t == ty).map(|i| i.2).sum() }

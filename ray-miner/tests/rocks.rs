@@ -124,3 +124,44 @@ async fn it_keeps_at_its_distance_from_the_rock_and_lets_it_go_when_stopped() {
     let _ = tokio::time::timeout(Duration::from_secs(3), run).await.expect("ends at once");
     assert!(fleet.take(mock::ROCK, me + 1_000_000), "let go when stopped");
 }
+
+#[tokio::test]
+async fn a_missions_ore_out_everywhere_it_digs_another_meanwhile_and_goes_back_when_a_rock_of_it_is_in_sight() {
+    let m = Mock::start().await;
+    let c = Client::connect(&m.url).await.unwrap();
+    c.login_key(mock::KEY, None).await.unwrap();
+    c.enter(None).await.unwrap();
+    m.tick(View { reset: true, add: vec![mock::ship_entity(), mock::rock_entity()], ..Default::default() });
+    assert!(c.wait(|s| s.in_space() && s.asteroids().len() == 1, secs(5.0)).await);
+    let mut a = Miner::new(opts(&m.url, &Claims::default()));
+    let g = ray_miner::Goal { ore: "ore.z".into(), need: 10, station: "sys.st1".into(), belt: "sys.b1".into() };
+    a.found_empty("sys.b1", Some("ore.z"));
+    {
+        let s = c.state();
+        assert_eq!(a.aim(&s, Some(&g)), Some(g.clone()), "the mission's own ore, till told otherwise");
+        // Зет out: Икс is dug for the missions to come, as much as the hold takes
+        assert_eq!(a.dig_aside(&s, &g).as_deref(), Some("ore.x"));
+        let aim = a.aim(&s, Some(&g)).unwrap();
+        assert_eq!((aim.ore.as_str(), aim.need, aim.station.as_str()), ("ore.x", i64::MAX, "sys.st1"));
+        // the agents: the one whose ore is out is asked last; not known what it asks — the highest first
+        let mut agents = s.clan("earth").unwrap().agents.into_iter().filter(|x| x.open).collect::<Vec<_>>();
+        let levels = |x: &[ray_client::Agent]| x.iter().map(|a| a.level).collect::<Vec<_>>();
+        a.ask_order(&s, "earth", &mut agents);
+        assert_eq!(levels(&agents), [2, 1]);
+        a.asked("earth", 2, "ore.z", 100);
+        a.asked("earth", 1, "ore.x", 100);
+        a.ask_order(&s, "earth", &mut agents);
+        assert_eq!(levels(&agents), [1, 2]);
+    }
+    // a rock of Зет grown back in sight: the mission's again
+    let z = Entity::Rock { id: 2006, ty: "ore.z".into(), name: "Зет".into(), pos: [402000.0, 0.0, 0.0], radius: 200.0, qty: 900, seed: 6, belt: mock::BELT };
+    m.tick(View { reset: true, add: vec![mock::ship_entity(), mock::rock_entity(), z], ..Default::default() });
+    assert!(c.wait(|s| s.asteroids().len() == 2, secs(5.0)).await);
+    let s = c.state();
+    assert_eq!(a.aim(&s, Some(&g)), Some(g.clone()));
+    assert_eq!(a.nowhere(&s, Some(&g)), None);
+    // the other one out as well: nothing to dig — it rests
+    assert_eq!(a.dig_aside(&s, &g).as_deref(), Some("ore.x"));
+    let x = ray_miner::Goal { ore: "ore.x".into(), ..g };
+    assert_eq!(a.dig_aside(&s, &x), None);
+}

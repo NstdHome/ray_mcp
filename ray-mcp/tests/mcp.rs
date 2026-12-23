@@ -1,5 +1,6 @@
 // The MCP server (the ray-mcp program) over stdio, JSON-RPC a line, against the stand-in game (ray-client mock.rs — no
-// game code): initialize, the tools' list, status, look_around, an order, a refused target, an unknown tool — and every
+// game code): initialize, the tools' list, status, look_around, an order, a refused target, an unknown tool; the commander's
+// tools: the account, a pilot's goal and its bot at work, the report, the pilot let go, the orders kept in a file — and every
 // line of its stdout is the protocol; without a key a plain error in the tool's answer, and the server lives on.
 use ray_client::mock::{self, Mock};
 use ray_client::protocol::View;
@@ -113,4 +114,49 @@ async fn without_a_key_a_plain_error_in_the_answer_and_the_server_lives() {
     mcp.init().await;
     let (err, s) = mcp.call("status", json!({})).await;
     assert!(err && s.contains("bad_key"), "{s}");
+}
+
+#[tokio::test]
+async fn the_commander_sees_the_account_gives_a_pilot_a_goal_reads_the_report_and_lets_it_go() {
+    let m = Mock::start().await;
+    let file = std::env::temp_dir().join(format!("ray-orders-{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&file);
+    let env = [("RAY_URL", m.url.as_str()), ("RAY_KEY", mock::KEY), ("RAY_ORDERS", file.to_str().unwrap())];
+    let mut mcp = Mcp::start(&env);
+    let init = mcp.init().await;
+    assert!(init["result"]["instructions"].as_str().unwrap_or("").contains("goal=barge"));
+    let (err, s) = mcp.call("crew", json!({})).await;
+    assert!(!err && s.contains("«Стриж»") && s.contains("без приказа") && s.contains("Права ключа: всё"), "{s}");
+    assert!(!m.called("Account.enter"), "the account is looked at without entering a pilot");
+    let (_, s) = mcp.call("report", json!({})).await;
+    assert!(s.contains("Ни у кого нет приказа"), "{s}");
+    // wrong ones: no such pilot, goal, belt — plain errors
+    for a in [json!({ "pilot": "Никто", "goal": "mine" }), json!({ "pilot": "Стриж", "goal": "fly" }), json!({ "pilot": "Стриж", "goal": "mine", "belt": "нет" })] {
+        let (err, s) = mcp.call("order", a).await;
+        assert!(err, "{s}");
+    }
+    let (err, s) = mcp.call("order", json!({ "pilot": "стриж", "goal": "barge" })).await;
+    assert!(!err && s.contains("«Стриж»: вырастить до баржи"), "{s}");
+    // its bot is in the pilot, by itself; the order is in the file
+    for _ in 0..100 { if m.called("Account.enter") { break; } tokio::time::sleep(Duration::from_millis(50)).await; }
+    assert!(m.called("Account.enter"), "the bot flies the pilot");
+    let kept: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(kept, json!([{ "pilot": "Стриж", "goal": "barge", "belt": null }]));
+    let (err, s) = mcp.call("report", json!({ "wait": 1 })).await;
+    assert!(!err && s.contains("«Стриж» — вырастить до баржи") && s.contains("Сделано:"), "{s}");
+    // the server closed and started anew: the order goes on from the file
+    drop(mcp);
+    let mut mcp = Mcp::start(&env);
+    mcp.init().await;
+    let mut s = String::new();
+    for _ in 0..100 {
+        s = mcp.call("crew", json!({})).await.1;
+        if s.contains("приказ — вырастить до баржи") { break; }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(s.contains("приказ — вырастить до баржи"), "{s}");
+    let (err, s) = mcp.call("dismiss", json!({ "pilot": "все" })).await;
+    assert!(!err && s.contains("бот остановлен"), "{s}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap().trim(), "[]");
+    let _ = std::fs::remove_file(&file);
 }

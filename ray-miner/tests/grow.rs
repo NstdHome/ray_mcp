@@ -4,7 +4,7 @@
 // and the one it grows toward; its next step from nothing to the level's pilot.
 use ray_client::mock::{self, Mock};
 use ray_client::{secs, Client};
-use ray_miner::grow::{self, Next, Step};
+use ray_miner::grow::{self, Target, Next, Step};
 use ray_proto::Val;
 use serde_json::{json, Value};
 
@@ -196,4 +196,106 @@ async fn its_way_from_nothing_skills_first_then_the_money_then_the_hull_and_its_
     // all on: the pilot
     put(&m, &c, &Pilot { skills: level1(), hull: "hull.f", fit: FIT.to_vec(), ..Default::default() }, 12).await;
     assert_eq!(next("sys.st1"), Next::Done);
+}
+
+// a miner's way to a barge: the skills it may learn already queued while the money for the book is earned
+#[tokio::test]
+async fn a_miner_grows_to_a_barge_of_its_race_with_a_drill_in_every_big_slot_and_learns_before_it_can_pay() {
+    let (m, c) = world(&Pilot { skills: json!({ "mining": 1 }), ..Default::default() }).await;
+    let barge = || grow::barge(&c.state(), false).unwrap();
+    let next = |here: &str| { let t = barge(); grow::next(&c.state(), &t, here) };
+    // of its own race, though the other one costs less; three drills
+    let t = barge();
+    assert_eq!((t.hull.as_str(), t.fit.clone(), sorted(t.skills.clone())), ("hull.b", vec!["mod.drill".to_string(); 3], skills(&[("barge", 1), ("mining", 3)])));
+    // the money (40) is short of the book (900): what may be learnt goes into the queue first, then it earns
+    assert_eq!(next("sys.st1"), Next::Do(Step::Learn { skill: "mining".into(), level: 3 }));
+    let queue = vec![("mining", 3)];
+    put(&m, &c, &Pilot { skills: json!({ "mining": 1 }), queue: queue.clone(), ..Default::default() }, 2).await;
+    assert_eq!(next("sys.st1"), Next::Earn("earth".into()));
+    let words = { let t = barge(); grow::plan(&c.state(), &t) };
+    assert!(words.contains("«Дробилка»") && words.contains("Баржи 1") && words.contains("Добыча 3") && words.contains("6300 слитков (есть 40)"), "{words}");
+    // the money for the book: bought, read, queued after the mining it asks
+    put(&m, &c, &Pilot { skills: json!({ "mining": 1 }), queue: queue.clone(), money: 1000, ..Default::default() }, 3).await;
+    assert_eq!(next("sys.st1"), Next::Do(Step::Buy { ty: "book.barge".into(), clan: "earth".into(), price: 900 }));
+    put(&m, &c, &Pilot { skills: json!({ "mining": 1 }), queue: queue.clone(), books: vec!["barge"], ..Default::default() }, 4).await;
+    assert_eq!(next("sys.st1"), Next::Do(Step::Learn { skill: "barge".into(), level: 1 }));
+    // learnt, the money short of the ship with its drills (4800 + 600) — nothing is bought by halves
+    let known = json!({ "mining": 3, "barge": 1 });
+    put(&m, &c, &Pilot { skills: known.clone(), money: 5000, ..Default::default() }, 5).await;
+    assert_eq!(next("sys.st1"), Next::Earn("earth".into()));
+    put(&m, &c, &Pilot { skills: known.clone(), money: 5400, ..Default::default() }, 6).await;
+    assert_eq!(next("sys.st1"), Next::Do(Step::Buy { ty: "hull.b".into(), clan: "earth".into(), price: 4800 }));
+    // on it with one drill: two more; what is on it stays on
+    put(&m, &c, &Pilot { skills: json!({ "mining": 3, "barge": 1, "shield": 1 }), money: 600, hull: "hull.b", fit: vec!["mod.shieldbst", "mod.drill"], ..Default::default() }, 7).await;
+    assert_eq!(barge().fit, ["mod.shieldbst", "mod.drill", "mod.drill", "mod.drill"].map(String::from).to_vec());
+    assert_eq!(next("sys.st1"), Next::Do(Step::Buy { ty: "mod.drill".into(), clan: "earth".into(), price: 200 }));
+    put(&m, &c, &Pilot { skills: known, hull: "hull.b", fit: vec!["mod.drill"; 3], ..Default::default() }, 8).await;
+    assert_eq!(next("sys.st1"), Next::Done);
+    assert!({ let t = barge(); grow::plan(&c.state(), &t) }.contains("готово"));
+}
+
+#[tokio::test]
+async fn a_keys_rights_are_read_from_the_account() {
+    let (m, c) = world(&Pilot::default()).await;
+    assert_eq!(c.state().rights(), None, "a key without rights may do everything");
+    assert!(c.state().belt_allowed("sys.b1"));
+    m.put(mock::ACCOUNT, "Account", Val::from(json!({ "id": "a1", "mark": 1, "pilots": [], "rights": { "buy": true, "token": false, "day": 5000, "safe": 0.5, "spent": 900 } })));
+    assert!(c.wait(|s| s.rights().is_some(), secs(5.0)).await);
+    let r = c.state().rights().unwrap();
+    assert_eq!((r.buy, r.token, r.day, r.safe, r.spent), (true, false, Some(5000), Some(0.5), 900));
+    // a limit that will never let the ship be bought is told at once, not on the day it could be paid for
+    let plan = || { let s = c.state(); grow::plan(&s, &grow::barge(&s, false).unwrap()) };
+    assert!(!plan().contains("без игрока"), "{}", plan());
+    let set = |mark: i64, buy: bool| m.put(mock::ACCOUNT, "Account", Val::from(json!({ "id": "a1", "mark": mark, "pilots": [], "rights": { "buy": buy, "token": false, "day": 3000, "safe": null, "spent": 0 } })));
+    set(2, true);
+    assert!(c.wait(|s| s.rights().is_some_and(|r| r.day == Some(3000)), secs(5.0)).await);
+    assert!(plan().contains("«Дробилка» стоит 4800, а ключу можно тратить 3000 в день — без игрока не купить"), "{}", plan());
+    set(3, false);
+    assert!(c.wait(|s| s.rights().is_some_and(|r| !r.buy), secs(5.0)).await);
+    assert!(plan().contains("ключу запрещены покупки"), "{}", plan());
+}
+
+// a new pilot's free points: put before anything is learnt where the way to the barge is the shortest, on top of the points
+// put already and under the cap; none free — nothing is moved
+#[tokio::test]
+async fn the_free_points_go_where_the_way_to_the_ship_is_the_shortest_and_are_put_once() {
+    let (m, c) = world(&Pilot::default()).await;
+    let with = |own: Value, attrs: Value, free: i64, mark: i64| {
+        let mut p = Value::from(&mock::pilot_state());
+        let o = p.as_object_mut().unwrap();
+        for (k, v) in [("station", json!(STATION_OBJ)), ("inSpace", json!(false)), ("skills", json!({})), ("books", json!([])), ("queue", json!([])), ("own", own), ("attrs", attrs), ("free", json!(free)), ("mark", json!(mark))] { o.insert(k.into(), v); }
+        m.put(mock::PILOT, "Pilot", Val::from(p));
+        let c = &c;
+        async move { assert!(c.wait(move |s| s.pilot().and_then(|x| x.get("mark")).and_then(Val::as_int) == Some(mark), secs(5.0)).await); }
+    };
+    let next = || { let s = c.state(); grow::next(&s, &grow::barge(&s, false).unwrap(), "sys.st1") };
+    let own = |h: i64, w: i64, k: i64| vec![("hand".to_string(), h), ("will".to_string(), w), ("calc".to_string(), k)];
+    // Добыча III (hand, half of calc) 6200 points, Баржи I (hand, half of will) 600: all into the hand
+    with(json!({}), json!({ "hand": 10, "will": 10, "calc": 10 }), 10, 11).await;
+    let hours = |s: &ray_client::State| grow::points(s, &[("barge".to_string(), 1)]).unwrap().0;
+    assert!((hours(&c.state()) - 6800.0 / 25.0 / 60.0).abs() < 1e-6, "{}", hours(&c.state()));
+    assert_eq!(next(), Next::Do(Step::Points { own: own(10, 0, 0) }));
+    assert_eq!(grow::points_text(&c.state(), &own(10, 0, 0)), "Сноровка +10");
+    // the race's three and two of its own there already: five more to the cap, the rest — to what the mining asks next
+    with(json!({ "hand": 2 }), json!({ "hand": 15, "will": 10, "calc": 10 }), 8, 12).await;
+    assert_eq!(next(), Next::Do(Step::Points { own: own(7, 0, 3) }));
+    // all put: the learning itself
+    with(json!({ "hand": 10 }), json!({ "hand": 20, "will": 10, "calc": 10 }), 0, 13).await;
+    assert!(matches!(next(), Next::Do(Step::Learn { .. } | Step::Buy { .. }) | Next::Earn(_)), "{:?}", next());
+}
+
+// a barge no clan sells yet is no reason to idle: its skills are learnt and its book read, no money is saved for it, and the
+// plan says why it waits
+#[tokio::test]
+async fn toward_a_barge_not_on_sale_yet_it_learns_and_says_what_it_waits_for() {
+    let (m, c) = world(&Pilot { skills: json!({ "mining": 1 }), money: 1000, ..Default::default() }).await;
+    assert_eq!(grow::barge(&c.state(), true).unwrap().hull, "hull.b", "one on sale first, though the other costs less");
+    let t = Target { hull: "hull.b3".into(), fit: vec!["mod.drill".into(); 3], skills: vec![("barge".into(), 1), ("mining".into(), 3)] };
+    let next = || grow::next(&c.state(), &t, "sys.st1");
+    assert_eq!(next(), Next::Do(Step::Learn { skill: "mining".into(), level: 3 }));
+    put(&m, &c, &Pilot { skills: json!({ "mining": 1 }), queue: vec![("mining", 3)], money: 1000, ..Default::default() }, 2).await;
+    assert_eq!(next(), Next::Do(Step::Buy { ty: "book.barge".into(), clan: "earth".into(), price: 900 }));
+    put(&m, &c, &Pilot { skills: json!({ "mining": 3, "barge": 1 }), money: 9000, ..Default::default() }, 3).await;
+    assert_eq!(next(), Next::Stuck("«Сито» ещё не продаётся (с заданиями 3-го уровня)".into()));
+    assert!(grow::plan(&c.state(), &t).contains("в магазине его ещё нет (с заданиями 3-го уровня)"), "{}", grow::plan(&c.state(), &t));
 }

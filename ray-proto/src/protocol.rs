@@ -82,6 +82,7 @@ pub mod err {
     pub const GOOGLE_OTHER: &str = "google_other";
     pub const BAD_KEY: &str = "bad_key"; // an API key not known
     pub const KEY_DENIED: &str = "key_denied"; // not by an API key: the account's own business (new pilots, keys, Google)
+    pub const KEY_LIMIT: &str = "key_limit"; // past what the player lets this key do: its rights, its money a day, its least security
     pub const NO_KEY: &str = "no_key";
     pub const KEYS_FULL: &str = "keys_full";
     pub const NO_PILOT: &str = "no_pilot"; // not a pilot of the account

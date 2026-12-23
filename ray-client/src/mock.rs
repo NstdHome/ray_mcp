@@ -29,7 +29,7 @@ pub const STATION: u32 = 1;
 pub const BELT: u32 = 2;
 const CLASSES: [(&str, &[&str], &[&str]); 7] = [
     ("Lobby", &["loginGoogle", "loginKey", "loginToken", "register", "setLang"], &["kicked"]),
-    ("Account", &["createKey", "createPilot", "deletePilot", "dropKey", "enter", "leave", "linkGoogle", "train", "unlinkGoogle"], &["changed"]),
+    ("Account", &["createKey", "createPilot", "deletePilot", "dropKey", "enter", "leave", "linkGoogle", "setKey", "train", "unlinkGoogle"], &["changed"]),
     ("Pilot", &["cheat", "chooseRace", "missionDecline", "missionDone", "missionDrop", "missionTake", "rename", "trainPay"], &["acted", "changed", "notice"]),
     ("Ship", &["alignTo", "approach", "dock", "keepAtRange", "lock", "moveTo", "orbit", "resync", "setSpeed", "stop", "unlock", "warpTo"], &["changed"]),
     ("Module", &["activate", "deactivate"], &["changed"]),
@@ -52,10 +52,10 @@ enum Cmd {
     Close(u16, String),
 }
 
-/// The stand-in server: one connection at a time.
+/// The stand-in server: several connections; what a test sends goes to the latest one.
 pub struct Mock {
     pub url: String,
-    cmd: Arc<Mutex<Option<mpsc::UnboundedSender<Cmd>>>>,
+    cmd: Arc<Mutex<Vec<mpsc::UnboundedSender<Cmd>>>>,
     calls: Arc<Mutex<Vec<(String, Val)>>>,
     /// the queries the sockets were opened with
     pub queries: Arc<Mutex<Vec<String>>>,
@@ -66,10 +66,12 @@ pub fn rules() -> Val { j!({ "id": "rules", "grid": 250000, "warpMin": 150000, "
 /// the content a HELLO carries: the rules of flight, two ores, a drill, a hull, a race and its home, a belt of ore Икс;
 /// a pirate's hull (npc), its gun and a scrambler; a fighter's: two frigates (Клинок: three big slots, +25 % damage, the
 /// power for a repair and two lasers; Шило: two), a laser, a shield booster, an armour repairer, the skills (the
-/// technique asks Фрегаты I) and the setting «combat» with its levels' pilots
+/// technique asks Фрегаты I, the barges — Добыча III), two barges (one of another race, cheaper) and the setting «combat» with its levels' pilots
 pub fn content() -> Val {
     j!({
         "setting": [rules(), { "id": "start", "system": "sys", "station": "sys.st1" },
+            { "id": "skills", "base": 10, "free": 10, "cap": 20, "levels": [200, 1000, 5000, 25000, 125000],
+              "attrs": [{ "id": "hand", "name": "Сноровка" }, { "id": "will", "name": "Выдержка" }, { "id": "calc", "name": "Расчёт" }] },
             { "id": "combat", "gate": "npc.gate", "bunker": "npc.bunker", "gateRange": 2500, "levels": [
                 { "lv": 1, "pilot": { "fleet": "frigate", "skills": { "lasers": 1, "shield": 1 }, "tech": 2 } },
                 { "lv": 2, "pilot": { "fleet": "frigate", "skills": { "lasers": 2, "shield": 2 }, "tech": 2 } }
@@ -79,7 +81,7 @@ pub fn content() -> Val {
             { "id": "ore.x", "cat": "ore", "name": "Руда Икс", "volume": 1 },
             { "id": "ore.y", "cat": "ore", "name": "Руда Игрек", "volume": 1 },
             { "id": "ore.z", "cat": "ore", "name": "Руда Зет", "volume": 1 },
-            { "id": "mod.drill", "cat": "module", "name": "Бур", "short": "Бур", "volume": 5, "yield": 10, "range": 12000, "cycle": 5 },
+            { "id": "mod.drill", "cat": "module", "name": "Бур", "short": "Бур", "volume": 5, "yield": 10, "range": 12000, "cycle": 5, "slot": "big", "power": 15, "cpu": 20 },
             { "id": "hull.t", "cat": "hull", "name": "Таран", "volume": 1000, "cargo": 100 },
             { "id": "npc.raider", "cat": "hull", "name": "Налётчик", "cls": "пиратский фрегат", "npc": true, "volume": 1000 },
             { "id": "npc.gun", "cat": "module", "name": "Пиратский лазер", "npc": true, "damage": 160, "cycle": 4, "range": 15000 },
@@ -91,6 +93,10 @@ pub fn content() -> Val {
             { "id": "mod.laser", "cat": "module", "name": "Лазерная пушка", "short": "Лазер", "slot": "big", "damage": 160, "cycle": 4, "range": 15000, "power": 26, "cpu": 24, "needs": [["lasers", 1]] },
             { "id": "mod.shieldbst", "cat": "module", "name": "Щит-ускоритель", "slot": "medium", "shieldRep": 200, "cycle": 5, "power": 18, "cpu": 28, "needs": [["shield", 1]] },
             { "id": "mod.armorrep", "cat": "module", "name": "Ремонт брони", "slot": "medium", "armorRep": 300, "cycle": 12, "power": 20, "cpu": 20, "needs": [["armor", 1]] },
+            { "id": "hull.b", "cat": "hull", "name": "Дробилка", "race": "earth", "fleet": "barge", "volume": 9000, "cargo": 1500, "slots": { "big": 3, "medium": 2 }, "power": 120, "cpu": 200 },
+            { "id": "hull.b2", "cat": "hull", "name": "Губка", "race": "water", "fleet": "barge", "volume": 9000, "cargo": 800, "slots": { "big": 3, "medium": 3 }, "power": 150, "cpu": 240 },
+            { "id": "hull.b3", "cat": "hull", "name": "Сито", "race": "air", "fleet": "barge", "volume": 9000, "cargo": 1500, "slots": { "big": 3, "medium": 2 }, "power": 120, "cpu": 200 },
+            { "id": "book.barge", "cat": "book", "name": "Книга: Баржи", "volume": 1 },
             { "id": "book.lasers", "cat": "book", "name": "Книга: Лазеры", "volume": 1 },
             { "id": "book.shield", "cat": "book", "name": "Книга: Щиты", "volume": 1 },
             { "id": "book.armor", "cat": "book", "name": "Книга: Броня", "volume": 1 },
@@ -98,8 +104,9 @@ pub fn content() -> Val {
             { "id": "book.tech-earth", "cat": "book", "name": "Книга: Техника Земли", "volume": 1 }
         ],
         "skill": [
-            { "id": "lasers", "name": "Лазеры" }, { "id": "shield", "name": "Щиты" }, { "id": "armor", "name": "Броня" },
-            { "id": "frig", "name": "Фрегаты" }, { "id": "tech-earth", "name": "Техника Земли", "needs": [["frig", 1]] }
+            { "id": "lasers", "name": "Лазеры", "rank": 1, "attrs": ["calc", "will"] }, { "id": "shield", "name": "Щиты", "rank": 1, "attrs": ["will", "calc"] }, { "id": "armor", "name": "Броня", "rank": 1, "attrs": ["will", "calc"] },
+            { "id": "barge", "name": "Баржи", "rank": 3, "attrs": ["hand", "will"], "needs": [["mining", 3]] }, { "id": "mining", "name": "Добыча", "rank": 1, "attrs": ["hand", "calc"] },
+            { "id": "frig", "name": "Фрегаты", "rank": 1, "attrs": ["hand", "calc"] }, { "id": "tech-earth", "name": "Техника Земли", "rank": 2, "attrs": ["hand", "will"], "needs": [["frig", 1]] }
         ],
         "race": [{ "id": "earth", "name": "Земляне", "home": "sys.st1", "hull": "hull.t" }],
         "system": [{ "id": "sys", "name": "Система" }],
@@ -116,6 +123,10 @@ pub fn clans() -> Val {
     ], "shop": [
         { "type": "hull.f", "price": 800, "needs": [["frig", 1], ["tech-earth", 1]] },
         { "type": "hull.f2", "price": 600, "needs": [["frig", 1], ["tech-earth", 1]] },
+        { "type": "hull.b", "price": 4800, "needs": [["barge", 1], ["mining", 3]] },
+        { "type": "hull.b2", "price": 4000, "needs": [["barge", 1], ["mining", 3]] },
+        { "type": "hull.b3", "price": 3000, "later": "с заданиями 3-го уровня", "needs": [["barge", 1], ["mining", 3]] },
+        { "type": "mod.drill", "price": 200, "needs": [["mining", 1]] }, { "type": "book.barge", "price": 900, "needs": [] },
         { "type": "mod.laser", "price": 200, "needs": [["lasers", 1]] },
         { "type": "mod.shieldbst", "price": 150, "needs": [["shield", 1]] },
         { "type": "mod.armorrep", "price": 150, "needs": [["armor", 1]] },
@@ -150,7 +161,7 @@ impl Mock {
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let (tx, rx) = mpsc::unbounded_channel();
-                *cmd.lock().unwrap() = Some(tx);
+                cmd.lock().unwrap().push(tx);
                 tokio::spawn(serve(stream, rx, calls.clone(), queries.clone()));
             }
         });
@@ -159,7 +170,7 @@ impl Mock {
     /// the calls the mock got: (Class.method, args)
     pub fn calls(&self) -> Vec<(String, Val)> { self.calls.lock().unwrap().clone() }
     pub fn called(&self, what: &str) -> bool { self.calls().iter().any(|(m, _)| m == what) }
-    fn cmd(&self, c: Cmd) { if let Some(tx) = &*self.cmd.lock().unwrap() { let _ = tx.send(c); } }
+    fn cmd(&self, c: Cmd) { if let Some(tx) = self.cmd.lock().unwrap().last() { let _ = tx.send(c); } }
     pub fn send(&self, p: Pkt) { self.cmd(Cmd::Send(p)); }
     /// a tick: the view as given; its check sum (when the view asks for one: Some) counted by the mock's mirror
     pub fn tick(&self, view: View) { self.cmd(Cmd::Tick(view)); }

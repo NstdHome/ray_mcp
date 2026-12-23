@@ -45,13 +45,18 @@ impl Miner {
     // the growth's next step for its work, docked at the station it is at
     fn grow_next(&self, s: &State) -> grow::Next {
         let here = s.station_key().unwrap_or("");
-        match self.work() {
-            Work::Fight => match grow::fighter(s, grow::aim(s)) {
-                Some(t) => grow::next(s, &t, here),
-                None => grow::Next::Stuck("в магазинах кланов нет корабля бойца".into()),
-            },
-            Work::Mine => grow::miner_next(s),
+        // (a miner in a ship without drills, not a barge: back to one with them first)
+        if self.work() == Work::Mine && s.drills().is_empty() && !grow::is_barge(s, &s.hull()) { return grow::miner_next(s); }
+        match (self.target(s), self.work()) {
+            (Some(t), _) => grow::next(s, &t, here),
+            (None, Work::Fight) => grow::Next::Stuck("в магазинах кланов нет корабля бойца".into()),
+            (None, Work::Mine) => grow::miner_next(s),
         }
+    }
+    /// what it grows toward at its work: a fighter's ship, a miner's barge (None — nothing sold for it, or no growth)
+    pub(crate) fn target(&self, s: &State) -> Option<grow::Target> {
+        if !self.o.grow { return None; }
+        match self.work() { Work::Fight => grow::fighter(s, grow::aim(s)), Work::Mine => grow::barge(s, self.o.ahead) }
     }
     /// it fights now: it is a combat level's pilot, and holds a combat mission (finished whatever its work) or none while
     /// its work is fighting (a mining mission in hand is done first)
@@ -82,6 +87,7 @@ impl Miner {
             let what = {
                 let s = c.state();
                 match &step {
+                    Step::Points { own } => format!("свободные очки — под то, что учить: {}", grow::points_text(&s, own)),
                     Step::Read { skill } => format!("читаю книгу навыка «{}»", s.skill_name(skill)),
                     Step::Learn { skill, level } => format!("в очередь: «{}» {level}", s.skill_name(skill)),
                     Step::Buy { ty, clan, price } => format!("покупаю «{}» за {}", s.type_name(ty), s.clan(clan).map(|k| k.money_text(*price)).unwrap_or_default()),
@@ -91,6 +97,7 @@ impl Miner {
                 }
             };
             let r = match &step {
+                Step::Points { own } => c.call("Pilot", "setAttrs", val!({ "own": Val::Map(own.iter().map(|(k, n)| (k.clone(), Val::from(*n))).collect()) })).await,
                 Step::Read { skill } => c.call("Pilot", "readBook", val!({ "skill": skill.as_str() })).await,
                 Step::Learn { skill, level } => c.call("Pilot", "queueAdd", val!({ "skill": skill.as_str(), "level": *level })).await,
                 Step::Buy { ty, clan, .. } => c.call("Pilot", "shopBuy", val!({ "clan": clan.as_str(), "type": ty.as_str(), "qty": 1 })).await,
@@ -108,6 +115,8 @@ impl Miner {
                         _ => {}
                     }
                     self.say(format!("Прокачка: {what}"));
+                    if matches!(step, Step::Board { .. }) { self.news(format!("Пересел: {what}"), false); }
+                    if matches!(step, Step::Points { .. }) { self.news(format!("Характеристики: {what}"), false); }
                     // (the server's patches come after its answer: what changed is in the state before the next look)
                     c.sync().await;
                     if let Step::Board { .. } = step { self.wait_as(c, |s| s.ship().is_some(), self.game(10.0)).await?; }
@@ -116,6 +125,7 @@ impl Miner {
                 Err(e) => {
                     self.refused.insert(key, std::time::Instant::now());
                     self.say(format!("Прокачка: {what} — не вышло: {}", e.message));
+                    self.news(format!("Не вышло: {what} — {}", e.message), true);
                     return Ok(Grown::Stuck(e.message));
                 }
             }
@@ -131,7 +141,7 @@ impl Miner {
             let s = c.state();
             let Some(t) = s.training().filter(|t| t.short()) else { return Ok(()) };
             let Some(k) = s.station_key().and_then(|k| s.clan_at(k)) else { return Ok(()) };
-            let target = if self.o.grow && self.work() == Work::Fight { grow::fighter(&s, grow::aim(&s)) } else { None };
+            let target = self.target(&s);
             let sum = grow::spare(&s, target.as_ref(), &k.id).min(t.left());
             if sum < 1 { return Ok(()); }
             (k.id.clone(), sum, k.money_text(sum))
@@ -148,6 +158,7 @@ impl Miner {
             Err(e) => {
                 self.refused.insert("жетон".into(), std::time::Instant::now());
                 self.say(format!("Жетон обучения: не вышло — {}", e.message));
+                self.news(format!("Жетон обучения: не вышло — {}", e.message), true);
                 Ok(())
             }
         }
@@ -198,6 +209,7 @@ impl Miner {
                 self.hand_in(c).await?;
                 if self.o.grow { if let Grown::Go(st, why) = self.grow(c).await? { self.go_home(c, &st, why).await?; continue; } }
                 self.save_for_token(c).await?;
+                self.look(c);
                 if !self.fighting(&c.state()) { return Ok(()); }
                 if c.state().mission().is_none() {
                     // the clan whose money its growth wants: its agents' missions

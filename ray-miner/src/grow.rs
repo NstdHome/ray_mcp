@@ -7,14 +7,20 @@
 // booster, else any sold), the best gun in every big slot, more repairs in the medium slots left, all within the hull's
 // power and CPU —, the level's skills and its hull's race's technique. It takes the missions of the highest level whose
 // pilot it is (ready) and grows toward the next one a clan's rating opens (aim). Its way there, one step at a time (next):
-//   the skills first — they take time: a skill not open — its book bought (at the seller's station, with its money)
-//   and read; open — its level put in the queue; queued — the time does it, the bot works on meanwhile;
+//   the free points of the attributes first (points): put where what is left to learn takes the least time — a new pilot
+//   has them all, and they save a quarter of its way and more; points put already are not moved;
+//   the skills — they take time: a book in the hangar read; every skill that may be learnt now — its level put in
+//   the queue (the time does it, the bot works on meanwhile); a skill not open — its book bought (at the seller's
+//   station, with its money);
 //   the money — every thing it still has to buy, each clan's own (a clan's money is spent in its shop only): a clan's
 //   short — the bot works for that clan (its agents' missions);
 //   then the tour — the skills learnt and the money there: the hull bought and boarded at its seller's station (the old
 //   ship stays parked there), the modules bought and fitted at each seller's station in turn: no thing is carried
 //   between stations.
-// A miner wants a ship with drills: the one it sits in, else one parked here (boarded).
+// A miner wants a barge with a drill in every big slot (barge): the barge it has, else one a clan sells — a clan whose
+// belt the key may fly to, then its own race's, then the soonest learnt and the cheapest. What is on it
+// stays: a better drill is not taken off. Till then it mines in the ship with drills it sits in, else one parked here
+// (miner_next). What is left of the way — plan, in words.
 // The training is the account's (one pilot of it learns free): while more of its pilots wait to learn than there are
 // places, the clans' money the growth does not want goes into the account's saving for a token (spare): one more learns.
 use ray_client::State;
@@ -66,9 +72,52 @@ pub fn chain(s: &State, wants: &[(String, i64)]) -> Vec<(String, i64)> {
     out
 }
 
+/// How long the pilot learns what it lacks of these skills with all they ask, in hours, and where its free points make it
+/// the shortest: all of its own points by attribute, the free ones added to those put already (none free — as they are).
+/// No numbers of the training in the content — none.
+pub fn points(s: &State, wants: &[(String, i64)]) -> Option<(f64, Vec<(String, i64)>)> {
+    let set = s.setting("skills")?;
+    let levels: Vec<f64> = set.get("levels")?.as_list()?.iter().filter_map(Val::as_f64).collect();
+    let ids: Vec<&str> = set.get("attrs")?.as_list()?.iter().map(|a| text(a, "id")).collect();
+    let p = s.pilot()?;
+    let whole = |k: &str, id: &str| p.get(k).and_then(|m| m.get(id)).and_then(Val::as_int).unwrap_or(0);
+    let base = number(set, "base") as i64;
+    let now: Vec<i64> = ids.iter().map(|id| if p.get("attrs").is_some() { whole("attrs", id) } else { base }).collect();
+    let room: Vec<i64> = now.iter().map(|a| (number(set, "cap") as i64 - a).max(0)).collect();
+    let free = p.get("free").and_then(Val::as_int).unwrap_or(0).clamp(0, room.iter().sum());
+    // (a level's points over the speed: the main attribute and half of the second a minute)
+    let work: Vec<(usize, usize, f64)> = chain(s, wants).iter().filter_map(|(k, l)| {
+        let sk = s.content("skill").iter().find(|x| text(x, "id") == k.as_str())?;
+        let a = sk.get("attrs")?.as_list()?;
+        let at = |i: usize| ids.iter().position(|id| a.get(i).and_then(Val::as_str) == Some(*id));
+        let left: f64 = (s.skill(k)..*l).filter_map(|i| levels.get(i as usize)).sum();
+        Some((at(0)?, at(1)?, left * number(sk, "rank")))
+    }).filter(|w| w.2 > 0.0).collect();
+    let time = |add: &[i64]| work.iter().map(|(m, n, sp)| sp / ((now[*m] + add[*m]) as f64 + (now[*n] + add[*n]) as f64 / 2.0).max(1.0)).sum::<f64>() / 60.0;
+    // every way to put them all (five attributes, ten points: a thousand)
+    let (mut best, mut add) = ((f64::INFINITY, vec![0; ids.len()]), vec![0; ids.len()]);
+    fn each(i: usize, left: i64, room: &[i64], add: &mut Vec<i64>, see: &mut dyn FnMut(&[i64])) {
+        if i + 1 >= room.len() { if i < room.len() && left <= room[i] { add[i] = left; see(add); } return; }
+        for n in 0..=left.min(room[i]) { add[i] = n; each(i + 1, left - n, room, add, see); }
+        add[i] = 0;
+    }
+    each(0, free, &room, &mut add, &mut |a| { let t = time(a); if t < best.0 - 1e-9 { best = (t, a.to_vec()); } });
+    Some((best.0, ids.iter().zip(&best.1).map(|(id, n)| (id.to_string(), whole("own", id) + n)).collect()))
+}
+
+/// the pilot's points in words: the attributes that get any now
+pub fn points_text(s: &State, own: &[(String, i64)]) -> String {
+    let had = |id: &str| s.pilot().and_then(|p| p.get("own")).and_then(|m| m.get(id)).and_then(Val::as_int).unwrap_or(0);
+    let names = s.setting("skills").and_then(|x| x.get("attrs")).and_then(Val::as_list).unwrap_or(&[]);
+    let name = |id: &str| names.iter().find(|a| text(a, "id") == id).map(|a| text(a, "name")).unwrap_or(id).to_string();
+    own.iter().filter(|(k, n)| *n > had(k)).map(|(k, n)| format!("{} +{}", name(k), n - had(k))).collect::<Vec<_>>().join(", ")
+}
+
 /// A step made docked, here.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Step {
+    /// the free points into the attributes: all of the pilot's own points as they are to be
+    Points { own: Vec<(String, i64)> },
     /// a skill's book in the hangar: read it (the skill opens)
     Read { skill: String },
     /// a skill level into the queue (its book read): the server adds what it needs before it
@@ -153,6 +202,76 @@ pub fn aim(s: &State) -> i64 {
     (r + 1).min(opened.max(1)).min(top).max(r).max(1)
 }
 
+fn text<'a>(v: &'a Val, k: &str) -> &'a str { v.get(k).and_then(Val::as_str).unwrap_or("") }
+fn number(v: &Val, k: &str) -> f64 { v.get(k).and_then(Val::as_f64).unwrap_or(0.0) }
+/// a hull of the barges' fleet
+pub fn is_barge(s: &State, hull: &str) -> bool { s.type_of(hull).is_some_and(|t| text(t, "fleet") == "barge") }
+
+/// The miner's aim: a barge and the cheapest drill in each of its big slots still free, while its power and CPU hold
+/// them; the skills its things ask. None — no barge is sold and it has none; ahead — one sold later is aimed at too.
+pub fn barge(s: &State, ahead: bool) -> Option<Target> {
+    let race = s.pilot().map(|p| p.str("race").to_string()).unwrap_or_default();
+    let clans = s.clans();
+    let sold = || clans.iter().flat_map(|k| k.shop.iter().filter(|w| w.later.is_none()).map(move |w| (k, w)));
+    let missing = |needs: &[(String, i64)]| needs.iter().map(|(k, l)| (l - s.skill(k)).max(0)).sum::<i64>();
+    // (the learning in tenths of an hour: about as long — the price says)
+    let long = |needs: &[(String, i64)]| points(s, needs).map_or(0, |(h, _)| (h * 10.0).round() as i64);
+    // (a clan's money is earned at its agents' belt: a key not let there earns none)
+    let shut = |clan: &str| s.content("belt").iter().filter(|b| text(b, "clan") == clan).any(|b| !s.belt_allowed(text(b, "id")));
+    let hull = if is_barge(s, &s.hull()) { s.hull() }
+    else if let Some(p) = s.parked().into_iter().find(|p| is_barge(s, &p.hull)) { p.hull }
+    else {
+        clans.iter().flat_map(|k| k.shop.iter().map(move |w| (k, w))).filter(|(_, w)| is_barge(s, &w.ty) && (ahead || w.later.is_none()))
+            .min_by_key(|(k, w)| (w.later.is_some(), shut(&k.id), s.type_of(&w.ty).is_none_or(|t| text(t, "race") != race), long(&w.needs), missing(&w.needs), w.price, w.ty.clone()))?
+            .1.ty.clone()
+    };
+    let t = s.type_of(&hull)?;
+    let big = |ty: &str| s.type_of(ty).is_some_and(|m| text(m, "slot") == "big");
+    let mut fit = if s.hull() == hull { s.fitted() } else { Vec::new() };
+    let sum = |fit: &[String], k: &str| fit.iter().filter_map(|ty| s.type_of(ty)).map(|m| number(m, k)).sum::<f64>();
+    let drill = sold().filter(|(_, w)| big(&w.ty) && s.type_of(&w.ty).is_some_and(|m| number(m, "yield") > 0.0)).min_by_key(|(_, w)| (missing(&w.needs), w.price)).map(|(_, w)| w.ty.clone());
+    let slots = t.get("slots").map(|x| number(x, "big")).unwrap_or(0.0) as usize;
+    if let Some(d) = drill.as_ref().and_then(|d| Some((d, s.type_of(d)?))) {
+        while fit.iter().filter(|ty| big(ty)).count() < slots && sum(&fit, "power") + number(d.1, "power") <= number(t, "power") + 1e-9 && sum(&fit, "cpu") + number(d.1, "cpu") <= number(t, "cpu") + 1e-9 {
+            fit.push(d.0.clone());
+        }
+    }
+    let mut skills: Vec<(String, i64)> = Vec::new();
+    for ty in std::iter::once(&hull).chain(drill.iter().filter(|d| fit.contains(d))) {
+        for (k, l) in s.seller(ty).map(|(_, w)| w.needs).unwrap_or_default() {
+            match skills.iter_mut().find(|x| x.0 == k) { Some(x) => x.1 = x.1.max(l), None => skills.push((k, l)) }
+        }
+    }
+    Some(Target { hull, fit, skills })
+}
+
+/// What is left of the way to the target, in words: the ship, the skill levels not learnt, the books and the things to
+/// buy, each clan's money there is of what they cost.
+pub fn plan(s: &State, t: &Target) -> String {
+    let ship = s.type_name(&t.hull);
+    if is_pilot(s, t) { return format!("готово: пилот летает на «{ship}»"); }
+    let skills: Vec<String> = t.skills.iter().filter(|(k, l)| s.skill(k) < *l).map(|(k, l)| format!("{} {l}", s.skill_name(k))).collect();
+    let books = t.skills.iter().filter(|(k, l)| s.skill(k) < *l && !s.skill_open(k)).map(|(k, _)| format!("book.{k}")).filter(|b| State::units(s.hangar(), b) == 0);
+    let mut owed: Vec<(ray_client::Clan, i64)> = Vec::new();
+    for ty in books.chain(left(s, t).into_iter().cloned()) {
+        let Some((k, w)) = s.seller(&ty) else { continue };
+        match owed.iter_mut().find(|x| x.0.id == k.id) { Some(x) => x.1 += w.price, None => owed.push((k, w.price)) }
+    }
+    let mut out = vec![if s.hull() == t.hull { format!("на «{ship}» не все модули") } else { format!("до корабля «{ship}»") }];
+    if !skills.is_empty() { out.push(format!("выучить: {}", skills.join(", "))); }
+    if let Some(why) = left(s, t).into_iter().find_map(|ty| s.seller(ty)?.1.later) { out.push(format!("в магазине его ещё нет ({why})")); }
+    // (the key's own limits in the way: only the player can lift them)
+    if let Some(r) = s.rights().filter(|_| !owed.is_empty()) {
+        let dear = left(s, t).into_iter().filter_map(|ty| Some((s.type_name(ty), s.seller(ty)?.1.price))).max_by_key(|x| x.1);
+        if !r.buy { out.push("ключу запрещены покупки — это меняет только игрок".into()); }
+        else if let (Some((name, price)), Some(day)) = (dear, r.day) {
+            if price > day { out.push(format!("«{name}» стоит {price}, а ключу можно тратить {day} в день — без игрока не купить")); }
+        }
+    }
+    if !owed.is_empty() { out.push(format!("заплатить: {}", owed.iter().map(|(k, sum)| format!("{} (есть {})", k.money_text(*sum), s.money(&k.id))).collect::<Vec<_>>().join(", "))); }
+    out.join("; ")
+}
+
 /// The target is flown: the hull sat in, every module of the fit on it.
 pub fn flown(s: &State, t: &Target) -> bool {
     if s.hull() != t.hull { return false; }
@@ -181,10 +300,13 @@ fn wanting(s: &State, things: &[&String]) -> Vec<(String, i64)> {
 // a thing at its seller's: bought here (Do), or flown to (Go), or its clan's money short (Earn); None — no one sells it
 fn get(s: &State, ty: &str, here: &str) -> Option<Next> {
     let (k, w) = s.seller(ty)?;
+    if let Some(why) = &w.later { return Some(Next::Stuck(not_yet(s, ty, why))); }
     Some(if s.money(&k.id) < w.price { Next::Earn(k.id) }
     else if k.station == here { Next::Do(Step::Buy { ty: ty.into(), clan: k.id, price: w.price }) }
     else { Next::Go(k.station.clone(), format!("За «{}» — на станцию клана «{}»", s.type_name(ty), k.name)) })
 }
+
+fn not_yet(s: &State, ty: &str, why: &str) -> String { format!("«{}» ещё не продаётся ({why})", s.type_name(ty)) }
 
 // what it has not got of the target, of each clan's shop: the hull, unless sat in or parked here; the modules neither on
 // it nor in the hangar here
@@ -208,7 +330,7 @@ fn left<'a>(s: &State, t: &'a Target) -> Vec<&'a String> {
 }
 
 /// The clan's money the growth does not want: all of it, less what the target still costs in this clan's shop (its hull
-/// and modules, the books of its skills not open yet). None for a target — a miner: nothing to buy.
+/// and modules, the books of its skills not open yet). None for a target — nothing to buy.
 pub fn spare(s: &State, t: Option<&Target>, clan: &str) -> i64 {
     let price = |ty: &str| s.seller(ty).filter(|(k, _)| k.id == clan).map(|(_, w)| w.price).unwrap_or(0);
     let owed: i64 = t.map(|t| {
@@ -218,7 +340,7 @@ pub fn spare(s: &State, t: Option<&Target>, clan: &str) -> i64 {
     (s.money(clan) - owed).max(0)
 }
 
-/// The fighter's next step toward the target, docked at the station «here» (its key).
+/// The next step toward the target, docked at the station «here» (its key).
 pub fn next(s: &State, t: &Target, here: &str) -> Next {
     if is_pilot(s, t) { return Next::Done; }
     let on_hull = s.hull() == t.hull;
@@ -228,21 +350,25 @@ pub fn next(s: &State, t: &Target, here: &str) -> Next {
     for (k, l) in t.skills.iter().filter(|(k, l)| s.skill(k) < *l) {
         match wants.iter_mut().find(|(x, _)| x == k) { Some(e) => e.1 = e.1.max(*l), None => wants.push((k.clone(), *l)) }
     }
-    let mut waiting = None;
-    for (k, l) in wants {
-        if !s.skill_open(&k) {
-            let book = format!("book.{k}");
-            if State::units(s.hangar(), &book) > 0 { return Next::Do(Step::Read { skill: k }); }
-            return get(s, &book, here).unwrap_or_else(|| Next::Stuck(format!("книгу навыка «{k}» никто не продаёт")));
-        }
-        if s.queued(&k) < l { return Next::Do(Step::Learn { skill: k, level: l }); }
-        waiting.get_or_insert((k, l));
+    if s.pilot().and_then(|p| p.get("free")).and_then(Val::as_int).unwrap_or(0) > 0 && !wants.is_empty() {
+        if let Some((_, own)) = points(s, &wants) { return Next::Do(Step::Points { own }); }
     }
+    let book = |k: &str| format!("book.{k}");
+    if let Some((k, _)) = wants.iter().find(|(k, _)| !s.skill_open(k) && State::units(s.hangar(), &book(k)) > 0) { return Next::Do(Step::Read { skill: k.clone() }); }
+    // (one whose own needs are open too: the server puts them before it; the rest wait for their books)
+    let open = |k: &str, l: i64| chain(s, &[(k.to_string(), l)]).iter().all(|(k, l)| s.skill(k) >= *l || s.skill_open(k));
+    if let Some((k, l)) = wants.iter().find(|(k, l)| s.queued(k) < *l && open(k, *l)) { return Next::Do(Step::Learn { skill: k.clone(), level: *l }); }
+    if let Some((k, _)) = wants.iter().find(|(k, _)| !s.skill_open(k)) {
+        return get(s, &book(k), here).unwrap_or_else(|| Next::Stuck(format!("книгу навыка «{}» никто не продаёт", s.skill_name(k))));
+    }
+    let waiting = wants.into_iter().next();
     // the money for what is still to buy, each clan's own
     let hangar = |ty: &str| State::units(s.hangar(), ty).max(0) as usize;
     let mut owed: Vec<(String, i64)> = Vec::new();
     for ty in left(s, t) {
         let Some((k, w)) = s.seller(ty) else { return Next::Stuck(format!("«{}» никто не продаёт", s.type_name(ty))) };
+        // (nothing is saved for what is not on sale; its skills are learnt already or learning)
+        if let Some(why) = &w.later { return Next::Stuck(not_yet(s, ty, why)); }
         match owed.iter_mut().find(|x| x.0 == k.id) { Some(x) => x.1 += w.price, None => owed.push((k.id, w.price)) }
     }
     if let Some((k, _)) = owed.iter().find(|(k, sum)| s.money(k) < *sum) { return Next::Earn(k.clone()); }

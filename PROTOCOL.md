@@ -190,7 +190,7 @@ A5 01                           id = 165
  {"name":"Module","rpc":["activate","deactivate"],"events":["changed"]},
  {"name":"Inventory","rpc":["move"],"events":["changed"]},
  {"name":"Station","rpc":["board","undock"],"events":["changed"]},
- {"name":"Account","rpc":["createKey","createPilot","deletePilot","dropKey","enter","leave","linkGoogle","train","unlinkGoogle"],"events":["changed"]}]
+ {"name":"Account","rpc":["createKey","createPilot","deletePilot","dropKey","enter","leave","linkGoogle","setKey","train","unlinkGoogle"],"events":["changed"]}]
 ```
 
 Списки `rpc` и `events` отсортированы; по сети метод — **номер в `rpc` его класса** (`method` в CALL), событие —
@@ -353,10 +353,29 @@ A5 01                           id = 165
   max: 20, free: 3, limit,               // мест всего, без подписки, доступно сейчас
   sub: {until} | null,                   // подписка до
   last,                                  // id последнего пилота
-  keys: [{id, name, created, used}],     // боту — []
+  keys: [{id, name, created, used, rights}],   // боту — []
   maxKeys: 5,
-  bot }                                  // имя ключа, если вошли по ключу, иначе null
+  bot,                                   // имя ключа, если вошли по ключу, иначе null
+  rights }                               // что можно этому ключу; null — всё (и у самого игрока)
 ```
+
+**Права ключа** ставит игрок, держит их сервер. Летать, копать, воевать, брать задания и ставить навыки в очередь можно
+любому ключу; отдельно — то, что стоит денег, и то, где опасно:
+
+```js
+rights: { buy,        // покупать в магазинах кланов и страховать корабль
+          token,      // вносить деньги кланов на жетон обучения (trainPay)
+          day,        // сколько денег кланов ключ может потратить за день по UTC, все его пилоты вместе; null — без предела
+          safe,       // не ниже какой безопасности летать и брать задания, 0…1; null — везде
+          spent }     // сколько потрачено сегодня (в аргументах createKey и setKey его нет)
+```
+
+- Не хватает права или предела — отказ `key_limit`: словами сказано, какой предел и сколько уже потрачено. Соединение
+  живёт, остальное можно. Повторять вызов незачем: права меняет только игрок; трата за день считается заново с полуночи
+  по UTC.
+- `rights: null` — всё, что может игрок, кроме дел аккаунта. Так работают и ключи, заведённые до появления прав.
+- Читы тестового сервера ключу с правами закрыты.
+- Игрок может менять права, пока бот летает: они действуют со следующего вызова, новые приходят в `Account.changed`.
 
 Мест под пилотов 20: три бесплатно, остальные — с подпиской. Кончилась подписка — пилоты сверх трёх ждут
 (`locked: true`): войти ими нельзя (`pilot_locked`), пока подписка не вернётся. Каким пилотом лететь, бот решает сам;
@@ -369,7 +388,8 @@ A5 01                           id = 165
 | `leave` | — | `true` | — | да |
 | `createPilot` | `{race?, own?, face?}` | `{pilot: карточка}` | `pilots_full`, `register_limit`, ошибки расы и портрета | `key_denied` |
 | `deletePilot` | `{pilot, name}` — имя для подтверждения | `true` | `bad_name`, `busy` | `key_denied` |
-| `createKey` | `{name}` — до 40 знаков, без имени — «бот» | `{key, id, name, created, used}` | `keys_full` | `key_denied` |
+| `createKey` | `{name, rights?}` — имя до 40 знаков, без имени — «бот»; без прав или `null` — может всё | `{key, id, name, created, used, rights}` | `keys_full`, `bad_request` (права указаны неверно) | `key_denied` |
+| `setKey` | `{id, rights}` — новые права ключа, `null` — всё | ключ, как в состоянии | `no_key`, `bad_request` | `key_denied` |
 | `dropKey` | `{id}` | `true` | `no_key` | `key_denied` |
 | `linkGoogle` | `{credential}` | ответ приходит после проверки Google | ошибки `google_*` | `key_denied` |
 | `unlinkGoogle` | — | `true` | — | `key_denied` |
@@ -815,7 +835,8 @@ h = 0x811C9DC5
 ## 11. Ключи, боты, несколько соединений
 
 - Бот входит по ключу API (`Lobby.loginKey`). Он управляет пилотами аккаунта, но не делами аккаунта: новые пилоты,
-  удаление, ключи, Google — `key_denied`. В `Account.state` у бота `google: null`, `keys: []` и `bot: <имя ключа>`.
+  удаление, ключи, Google — `key_denied`. В `Account.state` у бота `google: null`, `keys: []`, `bot: <имя ключа>` и
+  `rights` — что ему можно (раздел «Account»).
 - Ключ — `ray_` и base64url от 24 случайных байт; сервер хранит только его хэш, поэтому показать ключ второй раз
   нельзя. `used` у ключа обновляется не чаще раза в минуту.
 - Пилотом могут управлять **до 4 соединений** сразу (браузеры игрока и боты): у всех одни и те же объекты, все видят
@@ -855,6 +876,7 @@ h = 0x811C9DC5
 | `google_off`, `google_failed`, `google_unknown`, `google_taken`, `google_other` | вход и привязка Google |
 | `bad_key` | ключ API не подошёл |
 | `key_denied` | по ключу API так нельзя (дела аккаунта) |
+| `key_limit` | ключ дошёл до прав или предела, которые поставил игрок: покупка, жетон, трата за день, опасное место |
 | `no_key`, `keys_full` | нет такого ключа; ключей уже 5 |
 | `no_pilot`, `pilots_full` | нет такого пилота в аккаунте; мест больше нет (3 без подписки, 20 с ней) |
 | `pilot_locked` | пилот сверх бесплатных, а подписки нет: он ждёт |
@@ -927,7 +949,7 @@ C→S [4, 1, 11, 1, {"key":"ray_…"}]                                    Lobby.
 S→C [1, 12, 6, {"id":"a6af5126b931d","google":null,"pilots":[{"id":"pfaed9a8968d4","name":"Кречет-647",…},
        {"id":"p635157462cad","name":"Орлан-211","race":null,"face":null,"created":1797372186462,"ship":"Клёст",
         "where":"Литейня Долы","online":false,"links":[],"doing":null,"locked":false}],
-       "max":20,"free":3,"limit":3,"sub":null,"last":"p635157462cad","keys":[],"maxKeys":5,"bot":"шахтёр"}]
+       "max":20,"free":3,"limit":3,"sub":null,"last":"p635157462cad","keys":[],"maxKeys":5,"bot":"шахтёр","rights":null}]
                                                                        ADD Account
 S→C [5, 1, 1, {"account":{…},"pilot":null}]
 C→S [4, 2, 12, 4, {"pilot":"p635157462cad"}]                          Account.enter

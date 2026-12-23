@@ -1,13 +1,19 @@
-// The MCP server: a pilot's ship in «Луч» as a set of tools for an AI (Claude Code, Claude Desktop, any MCP client), on
-// the official Rust SDK (rmcp). The transport is stdio: JSON-RPC, a message a line; stdout is the protocol's only, the log
-// goes to stderr.
+// The MCP server: «Луч» as a set of tools for an AI (Claude Code, Claude Desktop, any MCP client), on the official Rust SDK
+// (rmcp): the account's pilots by large orders, a bot flying each of them (commander.rs), and one pilot's ship by hand
+// (tools.rs). The transport is stdio: JSON-RPC, a message a line; stdout is the protocol's only, the log goes to stderr.
 //
 //   RAY_URL=wss://<сайт игры>/ws RAY_KEY=ray_… RAY_PILOT=Имя ray-mcp
 //   (RAY_LANG=en — the game's own words in English; the tools' are Russian)
 //
-// It connects to the game at the first tool's call, and anew when the connection is gone.
+//   RAY_ORDERS=<файл> — the pilots' orders kept in a file: given again when the server starts anew
+//   RAY_PACE=50 — a game whose world runs so many times faster (a simulation)
+//
+// It connects to the game at the first tool's call, and anew when the connection is gone. The bots live as long as the
+// server does: when its client closes it, they stop and their ships fly home.
 use ray_client::{Client, Options};
-use ray_mcp::tools::{tools, ShipTools, INSTRUCTIONS};
+use ray_mcp::commander::{self, orders_of, orders_text};
+use ray_mcp::tools::{self, ShipTools};
+use ray_miner::crew::{Crew, CrewOptions};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation, InitializeResult, ListToolsResult, PaginatedRequestParams, ServerCapabilities, Tool,
 };
@@ -27,7 +33,12 @@ struct Ship {
     lang: Option<String>,
     // the connection and its tools; a tool's call holds it (a wait of minutes holds the next call too: one ship)
     tools: Arc<Mutex<Option<ShipTools>>>,
+    crew: Arc<Crew>,
+    // the file the orders are kept in
+    orders: Option<String>,
 }
+
+fn all_tools() -> Vec<(&'static str, &'static str, serde_json::Value)> { commander::tools().into_iter().chain(tools::tools()).collect() }
 
 impl Ship {
     // the connection: there — given, not — opened, signed in by the key, into the pilot
@@ -60,12 +71,12 @@ fn text(t: impl Into<String>, error: bool) -> CallToolResponse {
 impl ServerHandler for Ship {
     fn get_info(&self) -> InitializeResult {
         let mut server = Implementation::new("ray_mcp", env!("CARGO_PKG_VERSION"));
-        server.title = Some("Луч: корабль пилота".into());
-        InitializeResult::new(ServerCapabilities::builder().enable_tools().build()).with_server_info(server).with_instructions(INSTRUCTIONS)
+        server.title = Some("Луч: пилоты аккаунта".into());
+        InitializeResult::new(ServerCapabilities::builder().enable_tools().build()).with_server_info(server).with_instructions(format!("{}{}", commander::INSTRUCTIONS, tools::INSTRUCTIONS))
     }
 
     async fn list_tools(&self, _: Option<PaginatedRequestParams>, _: RequestContext<RoleServer>) -> Result<ListToolsResult, ErrorData> {
-        let list = tools().into_iter().map(|(name, description, schema)| {
+        let list = all_tools().into_iter().map(|(name, description, schema)| {
             let schema = match schema { serde_json::Value::Object(o) => o, _ => Default::default() };
             Tool::new(name, description, Arc::new(schema))
         });
@@ -74,8 +85,22 @@ impl ServerHandler for Ship {
 
     async fn call_tool(&self, req: CallToolRequestParams, _: RequestContext<RoleServer>) -> Result<CallToolResponse, ErrorData> {
         let name = req.name.to_string();
-        if !tools().iter().any(|t| t.0 == name) { return Err(ErrorData::invalid_params(format!("Нет такого инструмента: {name}"), None)); }
+        if !all_tools().iter().any(|t| t.0 == name) { return Err(ErrorData::invalid_params(format!("Нет такого инструмента: {name}"), None)); }
         let args = serde_json::Value::Object(req.arguments.unwrap_or_default());
+        // the commander's: beside each other, none waits for the ship's
+        if commander::tools().iter().any(|t| t.0 == name) {
+            let r = commander::run(&self.crew, &name, &args).await;
+            if let (Some(f), true) = (&self.orders, matches!(name.as_str(), "order" | "dismiss")) {
+                if let Err(e) = std::fs::write(f, orders_text(&self.crew.orders())) { log(&format!("приказы не записаны в {f}: {e}")); }
+            }
+            return Ok(match r {
+                Ok(t) => text(t, false),
+                Err(e) => {
+                    log(&format!("{name}: {e}"));
+                    text(format!("Ошибка [{}]: {}", e.code, e.message), true)
+                }
+            });
+        }
         let mut slot = self.tools.lock().await;
         if let Err(e) = self.ready(&mut slot).await {
             log(&format!("{name}: {e}"));
@@ -94,13 +119,34 @@ impl ServerHandler for Ship {
 #[tokio::main]
 async fn main() {
     let url = env("RAY_URL").unwrap_or_else(|| "ws://127.0.0.1:8771/ws".into());
-    let ship = Ship { url: url.clone(), key: env("RAY_KEY"), pilot: env("RAY_PILOT"), lang: env("RAY_LANG"), tools: Arc::default() };
+    let pace = env("RAY_PACE").and_then(|p| p.parse().ok()).unwrap_or(1.0);
+    let crew = Arc::new(Crew::new(CrewOptions { url: url.clone(), key: env("RAY_KEY").unwrap_or_default(), lang: env("RAY_LANG"), pace, log: Arc::new(|who, m| log(&format!("[{who}] {m}"))) }));
+    let ship = Ship { url: url.clone(), key: env("RAY_KEY"), pilot: env("RAY_PILOT"), lang: env("RAY_LANG"), tools: Arc::default(), crew: crew.clone(), orders: env("RAY_ORDERS") };
+    tokio::spawn(crew.clone().watch());
+    // the orders kept from the last time: given again
+    if let Some(f) = ship.orders.clone() {
+        let (kept, crew) = (orders_of(&std::fs::read_to_string(&f).unwrap_or_default()), crew.clone());
+        tokio::spawn(async move {
+            // (the game not there yet: waited for; a key not taken: no use)
+            while let Err(e) = crew.account().await {
+                if ray_miner::FATAL.contains(&e.code.as_str()) { break; }
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            }
+            for o in kept {
+                match crew.order(&o.pilot, o.goal, o.belt.as_deref()).await {
+                    Ok(_) => log(&format!("Приказ из файла: «{}» — {}", o.pilot, o.goal.name())),
+                    Err(e) => log(&format!("Приказ из файла не отдан: «{}» — {}", o.pilot, e.message)),
+                }
+            }
+        });
+    }
     log(&format!("Готов: {url}, пилот {}", ship.pilot.as_deref().unwrap_or("(первый в аккаунте)")));
     let tools = ship.tools.clone();
     match ship.serve(rmcp::transport::stdio()).await {
         Ok(s) => { let _ = s.waiting().await; }
         Err(e) => log(&format!("сбой: {e}")),
     }
+    crew.leave().await;
     if let Some(t) = tools.lock().await.as_ref() { t.client.close(); }
     log("stdin закрыт — выхожу");
 }

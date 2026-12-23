@@ -492,6 +492,7 @@ name = "ray-mcp"
 version = "0.1.0"
 dependencies = [
  "ray-client",
+ "ray-miner",
  "ray-proto",
  "rmcp",
  "serde_json",
