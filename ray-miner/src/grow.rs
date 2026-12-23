@@ -19,7 +19,8 @@
 //   between stations.
 // A miner wants a barge with a drill in every big slot (barge): the barge it has, else one a clan sells — a clan whose
 // belt the key may fly to, then its own race's, then the soonest learnt and the cheapest. What is on it
-// stays: a better drill is not taken off. Till then it mines in the ship with drills it sits in, else one parked here
+// stays: a better drill is not taken off. It sits in it once a clan's rating opens the agents whose missions are made for
+// barges (unrated): the starting field lets no barge dig. Till then it mines in the ship with drills it sits in, else one parked here
 // (miner_next). What is left of the way — plan, in words.
 // The training is the account's (one pilot of it learns free): while more of its pilots wait to learn than there are
 // places, the clans' money the growth does not want goes into the account's saving for a token (spare): one more learns.
@@ -32,6 +33,8 @@ pub struct Target {
     pub hull: String,
     pub fit: Vec<String>,
     pub skills: Vec<(String, i64)>,
+    /// its hull is the pilot's already and waits at this station, not here (the key; a station shows the ships at it only)
+    pub at: Option<String>,
 }
 
 /// The pilot a combat level is counted on (the setting combat.levels[].pilot): its ship's fleet, its skills, its hull's
@@ -184,7 +187,7 @@ pub fn fighter(s: &State, lv: i64) -> Option<Target> {
     let race = hull.get("race").and_then(Val::as_str).unwrap_or("");
     let mut skills = pilot.skills.clone();
     if pilot.tech > 0 && !race.is_empty() { skills.push((format!("tech-{race}"), pilot.tech)); }
-    Some(Target { hull: id(hull), fit, skills: chain(s, &skills) })
+    Some(Target { hull: id(hull), fit, skills: chain(s, &skills), at: None })
 }
 
 /// The pilot it is: the target flown and its skills learnt.
@@ -194,18 +197,27 @@ pub fn ready(s: &State) -> i64 {
     level_pilots(s).iter().filter(|p| fighter(s, p.lv).is_some_and(|t| is_pilot(s, &t))).map(|p| p.lv).max().unwrap_or(0)
 }
 /// the combat level the bot grows toward: the one after the level it is ready for, if a clan's rating opens its agents
-/// (else the ready one); at first the first
+/// (else the ready one) and a ship of its fleet is sold; at first the first
 pub fn aim(s: &State) -> i64 {
     let opened = s.clans().iter().flat_map(|k| { let r = s.rating(&k.id); k.agents.iter().filter(move |a| a.open && r >= a.need - 1e-9).map(|a| a.level).collect::<Vec<_>>() }).max().unwrap_or(1);
     let top = level_pilots(s).iter().map(|p| p.lv).max().unwrap_or(1);
     let r = ready(s);
-    (r + 1).min(opened.max(1)).min(top).max(r).max(1)
+    let next = (r + 1).min(opened.max(1)).min(top).max(r).max(1);
+    if next > r && r > 0 && fighter(s, next).is_none() { r } else { next }
 }
 
 fn text<'a>(v: &'a Val, k: &str) -> &'a str { v.get(k).and_then(Val::as_str).unwrap_or("") }
 fn number(v: &Val, k: &str) -> f64 { v.get(k).and_then(Val::as_f64).unwrap_or(0.0) }
 /// a hull of the barges' fleet
 pub fn is_barge(s: &State, hull: &str) -> bool { s.type_of(hull).is_some_and(|t| text(t, "fleet") == "barge") }
+
+/// The agents for barges closed to the pilot: no clan's rating opens one that is offered. The clan nearest to it (by the
+/// rating still to earn) and the rating asked. None — one is open, or there are none at all (nothing to wait for).
+pub fn unrated(s: &State) -> Option<(String, f64)> {
+    let all: Vec<(String, f64, f64)> = s.clans().iter().flat_map(|k| k.agents.iter().filter(|a| a.open && a.fleet == "barge").map(|a| (k.id.clone(), a.need, s.rating(&k.id))).collect::<Vec<_>>()).collect();
+    if all.iter().any(|(_, need, r)| *r >= need - 1e-9) { return None; }
+    all.into_iter().min_by(|a, b| (a.1 - a.2).total_cmp(&(b.1 - b.2)).then(a.0.cmp(&b.0))).map(|(k, need, _)| (k, need))
+}
 
 /// The miner's aim: a barge and the cheapest drill in each of its big slots still free, while its power and CPU hold
 /// them; the skills its things ask. None — no barge is sold and it has none; ahead — one sold later is aimed at too.
@@ -242,7 +254,7 @@ pub fn barge(s: &State, ahead: bool) -> Option<Target> {
             match skills.iter_mut().find(|x| x.0 == k) { Some(x) => x.1 = x.1.max(l), None => skills.push((k, l)) }
         }
     }
-    Some(Target { hull, fit, skills })
+    Some(Target { hull, fit, skills, at: None })
 }
 
 /// What is left of the way to the target, in words: the ship, the skill levels not learnt, the books and the things to
@@ -267,6 +279,10 @@ pub fn plan(s: &State, t: &Target) -> String {
         else if let (Some((name, price)), Some(day)) = (dear, r.day) {
             if price > day { out.push(format!("«{name}» стоит {price}, а ключу можно тратить {day} в день — без игрока не купить")); }
         }
+    }
+    if let Some((k, need)) = unrated(s).filter(|_| is_barge(s, &t.hull) && s.hull() != t.hull) {
+        let r = |x: f64| format!("{x:.2}").replace('.', ",");
+        out.push(format!("набрать рейтинг {} у клана «{}» (сейчас {}): с него дают задания для баржи", r(need), s.clan(&k).map(|k| k.name).unwrap_or_default(), r(s.rating(&k))));
     }
     if !owed.is_empty() { out.push(format!("заплатить: {}", owed.iter().map(|(k, sum)| format!("{} (есть {})", k.money_text(*sum), s.money(&k.id))).collect::<Vec<_>>().join(", "))); }
     out.join("; ")
@@ -308,13 +324,13 @@ fn get(s: &State, ty: &str, here: &str) -> Option<Next> {
 
 fn not_yet(s: &State, ty: &str, why: &str) -> String { format!("«{}» ещё не продаётся ({why})", s.type_name(ty)) }
 
-// what it has not got of the target, of each clan's shop: the hull, unless sat in or parked here; the modules neither on
+// what it has not got of the target, of each clan's shop: the hull, unless sat in, parked here or at another station; the modules neither on
 // it nor in the hangar here
 fn left<'a>(s: &State, t: &'a Target) -> Vec<&'a String> {
     let on_hull = s.hull() == t.hull;
     let hangar = |ty: &str| State::units(s.hangar(), ty).max(0) as usize;
     let mut left: Vec<&String> = Vec::new();
-    if !on_hull && !s.parked().iter().any(|p| p.hull == t.hull) { left.push(&t.hull); }
+    if !on_hull && t.at.is_none() && !s.parked().iter().any(|p| p.hull == t.hull) { left.push(&t.hull); }
     let mut on: Vec<String> = if on_hull { s.fitted() } else { Vec::new() };
     let mut spare: Vec<(String, usize)> = Vec::new();
     for ty in &t.fit {
@@ -376,6 +392,7 @@ pub fn next(s: &State, t: &Target, here: &str) -> Next {
     // the tour: the hull
     if !on_hull {
         if let Some(p) = s.parked().into_iter().find(|p| p.hull == t.hull) { return Next::Do(Step::Board { ship: p.id }); }
+        if let Some(st) = &t.at { return Next::Go(st.clone(), format!("За своим кораблём «{}»", s.type_name(&t.hull))); }
         return get(s, &t.hull, here).unwrap_or_else(|| Next::Stuck(format!("«{}» никто не продаёт", s.type_name(&t.hull))));
     }
     // on it: what is not of the target off; what is here on; the rest bought where it is sold (here first)

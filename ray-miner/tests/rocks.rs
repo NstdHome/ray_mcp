@@ -66,7 +66,7 @@ async fn for_a_mission_only_the_rocks_of_its_ore_and_the_belts_with_it() {
     assert_eq!(a.choose_rock(&s, Some("ore.x")), (s.thing(&mock::ROCK.to_string()), 1), "a mission's: its ore only");
     assert_eq!(a.choose_rock(&s, Some("ore.z")), (None, 0), "none of it here — another belt");
     // the belts: the agent's one with the ore; an ore no belt has — none (the miner gives the mission up)
-    let goal = |ore: &str| ray_miner::Goal { ore: ore.into(), need: 10, station: "sys.st1".into(), belt: "sys.b1".into() };
+    let goal = |ore: &str| ray_miner::Goal { ore: ore.into(), need: 10, station: "sys.st1".into(), belt: "sys.b1".into(), place: false };
     assert_eq!(a.choose_belt(&s, Some(&goal("ore.x"))).map(|b| b.key).ok(), Some("sys.b1".into()));
     assert!(a.choose_belt(&s, Some(&goal("ore.y"))).unwrap_err().message.contains("Руды «Руда Игрек» нет ни в одном поясе"));
     // no mission held — no goal
@@ -83,7 +83,7 @@ async fn a_belt_out_of_one_ore_is_still_the_one_for_another() {
     assert!(c.wait(|s| s.in_space() && s.asteroids().len() == 1, secs(5.0)).await);
     let mut a = Miner::new(opts(&m.url, &Claims::default()));
     let s = c.state();
-    let goal = |ore: &str| ray_miner::Goal { ore: ore.into(), need: 10, station: "sys.st1".into(), belt: "sys.b1".into() };
+    let goal = |ore: &str| ray_miner::Goal { ore: ore.into(), need: 10, station: "sys.st1".into(), belt: "sys.b1".into(), place: false };
     // the agent's belt mined out of Зет: a mission for it has nowhere to go, one for Икс goes there still, and so does a
     // miner without one
     a.found_empty("sys.b1", Some("ore.z"));
@@ -134,7 +134,7 @@ async fn a_missions_ore_out_everywhere_it_digs_another_meanwhile_and_goes_back_w
     m.tick(View { reset: true, add: vec![mock::ship_entity(), mock::rock_entity()], ..Default::default() });
     assert!(c.wait(|s| s.in_space() && s.asteroids().len() == 1, secs(5.0)).await);
     let mut a = Miner::new(opts(&m.url, &Claims::default()));
-    let g = ray_miner::Goal { ore: "ore.z".into(), need: 10, station: "sys.st1".into(), belt: "sys.b1".into() };
+    let g = ray_miner::Goal { ore: "ore.z".into(), need: 10, station: "sys.st1".into(), belt: "sys.b1".into(), place: false };
     a.found_empty("sys.b1", Some("ore.z"));
     {
         let s = c.state();
@@ -144,7 +144,7 @@ async fn a_missions_ore_out_everywhere_it_digs_another_meanwhile_and_goes_back_w
         let aim = a.aim(&s, Some(&g)).unwrap();
         assert_eq!((aim.ore.as_str(), aim.need, aim.station.as_str()), ("ore.x", i64::MAX, "sys.st1"));
         // the agents: the one whose ore is out is asked last; not known what it asks — the highest first
-        let mut agents = s.clan("earth").unwrap().agents.into_iter().filter(|x| x.open).collect::<Vec<_>>();
+        let mut agents = Miner::for_ship(&s, &s.clan("earth").unwrap());
         let levels = |x: &[ray_client::Agent]| x.iter().map(|a| a.level).collect::<Vec<_>>();
         a.ask_order(&s, "earth", &mut agents);
         assert_eq!(levels(&agents), [2, 1]);
@@ -164,4 +164,59 @@ async fn a_missions_ore_out_everywhere_it_digs_another_meanwhile_and_goes_back_w
     assert_eq!(a.dig_aside(&s, &g).as_deref(), Some("ore.x"));
     let x = ray_miner::Goal { ore: "ore.x".into(), ..g };
     assert_eq!(a.dig_aside(&s, &x), None);
+}
+
+// the pilot's mission for a barge, its ore at a mine of its own (its mark — 3001)
+fn mine_mission() -> ray_proto::Val {
+    ray_proto::val!({ "clan": "earth", "level": 3, "kind": "mine", "ore": "ore.x", "qty": 1230, "belt": "sys.b1", "beltName": "Пояс", "reward": 450, "min": 30, "takenAt": 1000, "until": 86401000,
+        "site": { "pos": [900000.0, 0.0, 0.0], "done": false, "failed": false } })
+}
+fn mine_mark() -> ray_proto::Val {
+    ray_proto::Val::List(vec![ray_proto::val!({ "id": 3001, "kind": "mine", "level": 3, "sys": "sys", "pos": [900000.0, 0.0, 0.0], "mine": true, "security": 0.6 })])
+}
+
+#[tokio::test]
+async fn a_missions_own_mine_goes_first_and_the_belts_once_it_is_dug_out() {
+    let m = Mock::start().await;
+    let c = Client::connect(&m.url).await.unwrap();
+    c.login_key(mock::KEY, None).await.unwrap();
+    c.enter(None).await.unwrap();
+    m.tick(View { reset: true, add: vec![mock::ship_entity()], ..Default::default() });
+    m.event(mock::PILOT, "Pilot", "changed", ray_proto::val!({ "mission": mine_mission(), "places": mine_mark() }));
+    assert!(c.wait(|s| s.in_space() && s.my_place().is_some(), secs(5.0)).await);
+    let mut a = Miner::new(opts(&m.url, &Claims::default()));
+    let s = c.state();
+    let g = a.goal(&s, "sys.st1").expect("a goal");
+    assert_eq!((g.ore.as_str(), g.need, g.place), ("ore.x", 1230, true));
+    // no rock of it in any belt: the mine is still there
+    a.found_empty("sys.b1", Some("ore.x"));
+    assert!(a.place_left(&s, Some(&g)));
+    assert_eq!(a.nowhere(&s, Some(&g)), None);
+    // dug out as well: nowhere; the belt grown back — there
+    a.found_empty("место 3001", Some("ore.x"));
+    assert!(!a.place_left(&s, Some(&g)));
+    assert!(a.nowhere(&s, Some(&g)).is_some());
+    // a miner told its belt goes to a mine by that belt only
+    let told = |belt: &str| Miner::new(MinerOptions { belt: Some(belt.into()), ..opts(&m.url, &Claims::default()) });
+    assert!(told("sys.b1").place_left(&s, Some(&g)) && told("пояс").place_left(&s, Some(&g)));
+    assert!(!told("sys.b2").place_left(&s, Some(&g)));
+}
+
+#[tokio::test]
+async fn it_warps_to_the_mine_by_the_missions_mark() {
+    let m = Mock::start().await;
+    let mut miner = Miner::new(opts(&m.url, &Claims::default()));
+    miner.log = Box::new(|m| eprintln!("{m}"));
+    let stop = miner.stopper();
+    let run = tokio::spawn(async move { miner.run().await });
+    let t = Instant::now();
+    while !m.called("Account.enter") && t.elapsed() < Duration::from_secs(5) { tokio::time::sleep(Duration::from_millis(20)).await; }
+    m.event(mock::PILOT, "Pilot", "changed", ray_proto::val!({ "mission": mine_mission(), "places": mine_mark() }));
+    m.tick(View { reset: true, add: vec![mock::ship_entity()], ..Default::default() });
+    let t = Instant::now();
+    while !m.called("Ship.warpTo") && t.elapsed() < Duration::from_secs(5) { tokio::time::sleep(Duration::from_millis(20)).await; }
+    let to = m.calls().iter().find(|(c, _)| c == "Ship.warpTo").and_then(|x| x.1.get("target").and_then(|v| v.as_int()));
+    stop.stop();
+    let _ = tokio::time::timeout(Duration::from_secs(3), run).await.expect("ends at once");
+    assert_eq!(to, Some(3001));
 }

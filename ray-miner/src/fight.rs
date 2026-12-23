@@ -14,7 +14,7 @@ use std::time::Duration;
 
 // a fighter is at its mission's place: a building of it in sight, or within so far of its mark (a place's rooms lie
 // within the setting's room of each other)
-const AT_PLACE: f64 = 50_000.0;
+pub(crate) const AT_PLACE: f64 = 50_000.0;
 // at the agent's belt for «Охрана» (the server counts the time while the pilot is within its reach of the belt)
 const AT_BELT: f64 = 30_000.0;
 // how long one look at the fight lasts before the bot looks again
@@ -48,7 +48,16 @@ impl Miner {
         // (a miner in a ship without drills, not a barge: back to one with them first)
         if self.work() == Work::Mine && s.drills().is_empty() && !grow::is_barge(s, &s.hull()) { return grow::miner_next(s); }
         match (self.target(s), self.work()) {
-            (Some(t), _) => grow::next(s, &t, here),
+            (Some(t), work) => match grow::next(s, &t, here) {
+                // (a barge, parked here or at the station it was bought at: once a clan's agents have missions for it, and the
+                // miner's mission in hand is done — or its ore is out everywhere: hours till it grows back)
+                n if work == Work::Mine && match &n { grow::Next::Do(Step::Board { .. }) => true, grow::Next::Go(st, _) => t.at.as_ref() == Some(st), _ => false } => match grow::unrated(s) {
+                    Some((clan, _)) => grow::Next::Earn(clan),
+                    None if s.mission().is_some_and(|m| !m.is_combat() && !self.is_out(&m.ore)) => grow::Next::Done,
+                    None => n,
+                },
+                n => n,
+            },
             (None, Work::Fight) => grow::Next::Stuck("в магазинах кланов нет корабля бойца".into()),
             (None, Work::Mine) => grow::miner_next(s),
         }
@@ -56,7 +65,15 @@ impl Miner {
     /// what it grows toward at its work: a fighter's ship, a miner's barge (None — nothing sold for it, or no growth)
     pub(crate) fn target(&self, s: &State) -> Option<grow::Target> {
         if !self.o.grow { return None; }
-        match self.work() { Work::Fight => grow::fighter(s, grow::aim(s)), Work::Mine => grow::barge(s, self.o.ahead) }
+        let t = match self.work() { Work::Fight => grow::fighter(s, grow::aim(s)), Work::Mine => grow::barge(s, self.o.ahead) }?;
+        let at = self.berths.get(&t.hull).filter(|st| s.hull() != t.hull && s.station_key() != Some(st.as_str())).cloned();
+        Some(grow::Target { at, ..t })
+    }
+    // docked: the ships parked here (seen at their own station only) — remembered when it flies on
+    fn see_parked(&mut self, s: &State) {
+        let Some(here) = s.station_key().map(str::to_string) else { return };
+        self.berths.retain(|_, st| *st != here);
+        for p in s.parked() { self.berths.insert(p.hull, here.clone()); }
     }
     /// it fights now: it is a combat level's pilot, and holds a combat mission (finished whatever its work) or none while
     /// its work is fighting (a mining mission in hand is done first)
@@ -68,14 +85,19 @@ impl Miner {
     pub(crate) fn earn_at(&self, s: &State) -> Option<(String, String)> {
         let grow::Next::Earn(clan) = self.grow_next(s) else { return None };
         let k = s.clan(&clan)?;
-        Some((k.station.clone(), format!("Для прокачки нужны деньги клана «{}» — беру задания у его агентов", k.name)))
+        // (the barge is here: what it lacks is the rating)
+        let rated = grow::unrated(s).filter(|_| s.parked().iter().map(|p| &p.hull).chain(self.berths.keys()).any(|h| grow::is_barge(s, h)));
+        Some((k.station.clone(), match rated {
+            Some((_, need)) => format!("Баржа ждёт рейтинга {} у клана «{}» — беру задания у его агентов", crate::rating_text(need), k.name),
+            None => format!("Для прокачки нужны деньги клана «{}» — беру задания у его агентов", k.name),
+        }))
     }
 
     // Docked: the growth's steps here, one after another — read, learn, buy, board, fit, unfit — till it wants a flight,
     // money, time, or nothing more.
     pub(crate) async fn grow(&mut self, c: &Client) -> Result<Grown, Stop> {
         for _ in 0..32 {
-            let next = { let s = c.state(); if !s.docked() { return Ok(Grown::Work); } self.grow_next(&s) };
+            let next = { let s = c.state(); if !s.docked() { return Ok(Grown::Work); } self.see_parked(&s); self.grow_next(&s) };
             let step = match next {
                 grow::Next::Do(st) => st,
                 grow::Next::Go(st, why) => return Ok(Grown::Go(st, why)),

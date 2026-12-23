@@ -229,7 +229,8 @@ impl Clan {
     }
 }
 /// A clan's agent: its level, the rating with the clan it gives missions from (need), offered now (open), the m³ of ore
-/// a mining mission asks, what a mission pays.
+/// a mining mission asks, what a mission pays, the fleet of the ship its mining missions are made for («miner», «barge»;
+/// empty — not told), and whether such a mission has a place of its own with its ore (Mission.has_place).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Agent {
     pub level: i64,
@@ -238,9 +239,12 @@ pub struct Agent {
     pub open: bool,
     pub volume: f64,
     pub reward: i64,
+    pub fleet: String,
+    pub place: bool,
 }
 /// The pilot's mission (Pilot.mission), handed in at the clan's station by `until` (ms since 1970). Its kind: «mine» —
-/// so many units of an ore, from the belt named or any; a combat one (the setting «combat») — «den», «outpost», «depot»
+/// so many units of an ore, from the belt named or any (from level 3 — made for barges — its ore waits at a place of the
+/// mission's own by that belt, «шахта», its mark among the pilot's places); a combat one (the setting «combat») — «den», «outpost», «depot»
 /// («Зачистка»: pirates at a place of the mission's own by the belt, its mark among the pilot's places) or «guard»
 /// («Охрана»: the clan's miners in the belt, kept from the raids for so many minutes); done when the server says so
 /// (site.done).
@@ -258,7 +262,7 @@ pub struct Mission {
     pub until: f64,
     /// a combat mission's size: the waves, the depot's strength, the guard's minutes
     pub size: f64,
-    /// a combat mission's place as the server plays it
+    /// the mission's place as the server plays it: a combat one's, a mining one's own (where it is)
     pub site: Option<Site>,
 }
 /// The mission kinds a pilot asks an agent for (missionTake's kind): mining, «Зачистка» (the agent draws its
@@ -276,8 +280,8 @@ impl Mission {
     }
     /// a combat mission: «Зачистка» or «Охрана»
     pub fn is_combat(&self) -> bool { self.kind != "mine" }
-    /// at a place of its own (a mark): «Зачистка»
-    pub fn has_place(&self) -> bool { matches!(self.kind.as_str(), "den" | "outpost" | "depot") }
+    /// at a place of its own (a mark): «Зачистка», a mining mission with its mine
+    pub fn has_place(&self) -> bool { matches!(self.kind.as_str(), "den" | "outpost" | "depot") || (self.kind == "mine" && self.site.is_some()) }
     /// the server says it is done: hand it in
     pub fn done(&self) -> bool { self.site.as_ref().is_some_and(|s| s.done) }
 }
@@ -614,6 +618,17 @@ impl State {
         let belt = row("belt", key);
         belt.and_then(sec).or_else(|| belt.and_then(|b| row("system", b.get("system").and_then(Val::as_str)?)).and_then(sec)).is_none_or(|x| x >= safe - 1e-9)
     }
+    /// the fleet of the hull the pilot sits in: «miner» (the starting ships: a hull that names none), «barge», «frigate»…
+    pub fn fleet(&self) -> String { self.type_of(&self.hull()).and_then(|t| t.get("fleet")).and_then(Val::as_str).unwrap_or("miner").to_string() }
+    /// a belt whose rocks the own ship may drill: one that names the fleets that may (its mine: the starting field lets only
+    /// miners) has the own ship's among them
+    pub fn belt_digs(&self, key: &str) -> bool {
+        let fleet = self.fleet();
+        let mine = self.content("belt").iter().find(|b| b.get("id").and_then(Val::as_str) == Some(key)).and_then(|b| b.get("mine")).and_then(Val::as_list).unwrap_or(&[]);
+        mine.is_empty() || mine.iter().any(|f| f.as_str() == Some(fleet.as_str()))
+    }
+    /// a belt open to the own ship and the key: it may be flown to and its rocks drilled
+    pub fn belt_open(&self, key: &str) -> bool { self.belt_allowed(key) && self.belt_digs(key) }
     /// units of an item's type in an inventory
     pub fn units(inv: Option<&Obj>, ty: &str) -> i64 { State::items(inv).iter().filter(|(_, t, _)| t == ty).map(|i| i.2).sum() }
 
@@ -629,6 +644,8 @@ impl State {
                 open: a.get("open").is_some_and(Val::truthy),
                 volume: a.get("volume").and_then(Val::as_f64).unwrap_or(0.0),
                 reward: a.get("reward").and_then(Val::as_int).unwrap_or(0),
+                fleet: s(a, "fleet"),
+                place: a.get("place").is_some_and(Val::truthy),
             }).collect();
             let money = k.get("money").and_then(Val::as_list).unwrap_or(&[]).iter().filter_map(|w| w.as_str().map(str::to_string)).collect();
             let shop = k.get("shop").and_then(Val::as_list).unwrap_or(&[]).iter().map(|w| Ware {

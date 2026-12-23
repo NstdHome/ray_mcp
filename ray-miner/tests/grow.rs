@@ -82,8 +82,8 @@ async fn the_fighter_is_the_hull_whose_big_slots_hit_hardest_fitted_within_its_p
     assert_eq!(sorted(t.skills), skills(&[("frig", 1), ("lasers", 1), ("shield", 1), ("tech-earth", 2)]));
     let t2 = grow::fighter(&s, 2).unwrap();
     assert_eq!((t2.hull.as_str(), sorted(t2.skills)), ("hull.f", skills(&[("frig", 1), ("lasers", 2), ("shield", 2), ("tech-earth", 2)])));
-    assert_eq!(grow::fighter(&s, 3), None, "no pilot of the third level in the setting");
-    assert_eq!(grow::level_pilots(&s).iter().map(|p| p.lv).collect::<Vec<_>>(), [1, 2]);
+    assert_eq!(grow::fighter(&s, 3), None, "the third level's — a cruiser nobody sells");
+    assert_eq!(grow::level_pilots(&s).iter().map(|p| p.lv).collect::<Vec<_>>(), [1, 2, 3]);
 }
 
 #[tokio::test]
@@ -105,6 +105,9 @@ async fn it_is_ready_for_the_level_whose_pilot_it_is_and_grows_toward_the_next_a
     // the second level's skills: ready for it, the top
     let second = Pilot { skills: json!({ "frig": 1, "tech-earth": 2, "shield": 2, "lasers": 2 }), hull: "hull.f", fit: FIT.to_vec(), ..Default::default() };
     put(&m, &c, &second, 5).await;
+    assert_eq!(levels(&c), (2, 2));
+    // the rating opens the third, but no ship of its fleet is sold: it stays the second's pilot, at work
+    put(&m, &c, &Pilot { rating: 5.0, ..second }, 6).await;
     assert_eq!(levels(&c), (2, 2));
 }
 
@@ -225,6 +228,12 @@ async fn a_miner_grows_to_a_barge_of_its_race_with_a_drill_in_every_big_slot_and
     assert_eq!(next("sys.st1"), Next::Earn("earth".into()));
     put(&m, &c, &Pilot { skills: known.clone(), money: 5400, ..Default::default() }, 6).await;
     assert_eq!(next("sys.st1"), Next::Do(Step::Buy { ty: "hull.b".into(), clan: "earth".into(), price: 4800 }));
+    // bought, and it waits at another station: flown to, not bought anew; its price is owed no more
+    put(&m, &c, &Pilot { skills: known.clone(), money: 700, ..Default::default() }, 60).await;
+    let (home, away) = (barge(), Target { at: Some("sys.st2".into()), ..barge() });
+    let (step, spare) = { let s = c.state(); (grow::next(&s, &away, "sys.st1"), (grow::spare(&s, Some(&away), "earth"), grow::spare(&s, Some(&home), "earth"))) };
+    assert!(matches!(&step, Next::Go(st, why) if st == "sys.st2" && why.contains("«Дробилка»")), "{step:?}");
+    assert_eq!(spare, (100, 0), "three drills still to buy");
     // on it with one drill: two more; what is on it stays on
     put(&m, &c, &Pilot { skills: json!({ "mining": 3, "barge": 1, "shield": 1 }), money: 600, hull: "hull.b", fit: vec!["mod.shieldbst", "mod.drill"], ..Default::default() }, 7).await;
     assert_eq!(barge().fit, ["mod.shieldbst", "mod.drill", "mod.drill", "mod.drill"].map(String::from).to_vec());
@@ -290,7 +299,7 @@ async fn the_free_points_go_where_the_way_to_the_ship_is_the_shortest_and_are_pu
 async fn toward_a_barge_not_on_sale_yet_it_learns_and_says_what_it_waits_for() {
     let (m, c) = world(&Pilot { skills: json!({ "mining": 1 }), money: 1000, ..Default::default() }).await;
     assert_eq!(grow::barge(&c.state(), true).unwrap().hull, "hull.b", "one on sale first, though the other costs less");
-    let t = Target { hull: "hull.b3".into(), fit: vec!["mod.drill".into(); 3], skills: vec![("barge".into(), 1), ("mining".into(), 3)] };
+    let t = Target { hull: "hull.b3".into(), fit: vec!["mod.drill".into(); 3], skills: vec![("barge".into(), 1), ("mining".into(), 3)], at: None };
     let next = || grow::next(&c.state(), &t, "sys.st1");
     assert_eq!(next(), Next::Do(Step::Learn { skill: "mining".into(), level: 3 }));
     put(&m, &c, &Pilot { skills: json!({ "mining": 1 }), queue: vec![("mining", 3)], money: 1000, ..Default::default() }, 2).await;
@@ -298,4 +307,41 @@ async fn toward_a_barge_not_on_sale_yet_it_learns_and_says_what_it_waits_for() {
     put(&m, &c, &Pilot { skills: json!({ "mining": 3, "barge": 1 }), money: 9000, ..Default::default() }, 3).await;
     assert_eq!(next(), Next::Stuck("«Сито» ещё не продаётся (с заданиями 3-го уровня)".into()));
     assert!(grow::plan(&c.state(), &t).contains("в магазине его ещё нет (с заданиями 3-го уровня)"), "{}", grow::plan(&c.state(), &t));
+}
+
+// The levels made for barges: a miner is not sent to them whatever its rating; a barge sits idle at the station till a
+// clan's rating opens them, takes them first, goes to the clan that gives them, and digs no field left to miners.
+#[tokio::test]
+async fn the_missions_for_barges_are_a_barges_and_a_barge_waits_for_the_rating_that_opens_them() {
+    let (m, c) = world(&Pilot { rating: 5.0, ..Default::default() }).await;
+    let miner = ray_miner::Miner::new(Default::default());
+    let levels = |c: &Client, clan: &str| { let s = c.state(); let k = s.clan(clan).unwrap(); ray_miner::Miner::for_ship(&s, &k).iter().map(|a| a.level).collect::<Vec<_>>() };
+    assert_eq!(levels(&c, "earth"), [1, 2], "in a miner: its levels only");
+    assert_eq!(grow::unrated(&c.state()), None, "a barge would have work: earth's rating opens it");
+    assert!(c.state().belt_open("sys.b2"));
+    assert_eq!(miner.work_at(&c.state()), None);
+    // in a barge
+    let barge = Pilot { rating: 5.0, hull: "hull.b", skills: json!({ "mining": 3, "barge": 1 }), fit: vec!["mod.drill"; 3], ..Default::default() };
+    put(&m, &c, &barge, 2).await;
+    assert_eq!(levels(&c, "earth"), [1, 2, 3]);
+    let mut a = { let s = c.state(); ray_miner::Miner::for_ship(&s, &s.clan("earth").unwrap()) };
+    miner.ask_order(&c.state(), "earth", &mut a);
+    assert_eq!(a.iter().map(|a| a.level).collect::<Vec<_>>(), [3, 2, 1]);
+    assert!(c.state().belt_open("sys.b1") && !c.state().belt_open("sys.b2"), "the miners' field lets no barge dig");
+    assert_eq!(miner.work_at(&c.state()), None, "here is its work");
+    // the clan here has none for its rating, another has: there; none has — here, whatever there is
+    let away = |mark: i64, earth: f64, water: f64| { let m = &m; let c = &c; let barge = &barge; async move {
+        put(m, c, barge, mark).await;
+        m.event(mock::PILOT, "Pilot", "changed", Val::from(json!({ "clans": { "earth": { "rating": earth, "jetons": 0 }, "water": { "rating": water, "jetons": 0 } } })));
+        assert!(c.wait(move |s| s.rating("earth") == earth && s.rating("water") == water, secs(5.0)).await);
+    } };
+    away(3, 2.0, 3.5).await;
+    assert_eq!(miner.work_at(&c.state()).map(|x| x.0).as_deref(), Some("sys.st2"));
+    away(4, 2.0, 1.0).await;
+    assert_eq!(miner.work_at(&c.state()), None);
+    // nobody's rating opens them: the nearest to it, and what it asks — in the plan of a pilot not in its barge yet
+    assert_eq!(grow::unrated(&c.state()), Some(("earth".to_string(), 3.0)));
+    put(&m, &c, &Pilot { rating: 2.5, ..Default::default() }, 5).await;
+    let words = { let s = c.state(); grow::plan(&s, &grow::barge(&s, false).unwrap()) };
+    assert!(words.contains("набрать рейтинг 3,00 у клана «Литейщики» (сейчас 2,50)"), "{words}");
 }

@@ -92,16 +92,31 @@ async fn the_clans_their_agents_and_the_pilots_mission() {
         assert!(s.clan_at("sys.b1").is_none());
         assert_eq!((s.rating("earth"), s.money("earth"), s.rating("water")), (1.5, 40, 0.0));
         let a = s.agent_for(&k).expect("an agent");
-        assert_eq!((a.level, a.name.as_str(), a.reward), (2, "Плавильщик", 200), "level 3 is not offered yet, level 2 is open at 1.5");
+        assert_eq!((a.level, a.name.as_str(), a.reward), (2, "Плавильщик", 200), "level 2 is open at 1.5, level 3 asks 3");
+        assert_eq!(k.agents.iter().map(|a| (a.fleet.as_str(), a.place)).collect::<Vec<_>>(), [("miner", false), ("miner", false), ("barge", true)]);
         assert_eq!(s.mission(), None);
         assert_eq!(s.belts_with("ore.x"), ["sys.b1"]);
         assert!(s.belts_with("ore.y").is_empty());
+        // (the field only miners dig: the starting ship is one)
+        assert_eq!((s.fleet().as_str(), s.belt_digs("sys.b1"), s.belt_digs("sys.b2")), ("miner", true, true));
         assert_eq!(s.thing(&mock::ROCK.to_string()).map(|r| r.ore), Some("ore.x".into()));
     }
     m.event(mock::PILOT, "Pilot", "changed", j!({ "mission": { "clan": "earth", "level": 2, "kind": "mine", "ore": "ore.x", "qty": 380, "belt": "sys.b1", "beltName": "Пояс", "reward": 200, "min": 20, "takenAt": 1000, "until": 86401000 } }));
     assert!(c.wait(|s| s.mission().is_some(), secs(5.0)).await);
     let mission = c.state().mission().unwrap();
     assert_eq!((mission.clan.as_str(), mission.ore.as_str(), mission.qty, mission.belt.as_str(), mission.reward), ("earth", "ore.x", 380, "sys.b1", 200));
+    assert!(!mission.has_place(), "a belt's: no place of its own");
+    // a barge's: its ore at a mine of the mission's own, its mark among the places
+    m.event(mock::PILOT, "Pilot", "changed", j!({ "mission": { "clan": "earth", "level": 3, "kind": "mine", "ore": "ore.x", "qty": 1230, "belt": "sys.b1", "beltName": "Пояс", "reward": 450, "min": 30, "takenAt": 1000, "until": 86401000,
+        "site": { "pos": [500000.0, 0.0, 0.0], "wave": 0, "waves": 0, "alive": 0, "open": false, "depot": 0, "left": 0, "miners": 0, "running": false, "done": false, "failed": false } },
+        "places": [{ "id": 3001, "kind": "mine", "level": 3, "sys": "sys", "pos": [500000.0, 0.0, 0.0], "mine": true, "security": 0.6 }] }));
+    assert!(c.wait(|s| s.mission().is_some_and(|m| m.level == 3), secs(5.0)).await);
+    {
+        let s = c.state();
+        let own = s.mission().unwrap();
+        assert!(own.has_place() && !own.is_combat() && !own.done());
+        assert_eq!(s.my_place().map(|p| (p.id, p.kind)), Some((3001, "mine".to_string())));
+    }
     m.event(mock::PILOT, "Pilot", "changed", j!({ "mission": Val::Null }));
     assert!(c.wait(|s| s.mission().is_none(), secs(5.0)).await, "handed in: none");
 }

@@ -63,10 +63,11 @@ pub struct Mock {
 
 pub fn rules() -> Val { j!({ "id": "rules", "grid": 250000, "warpMin": 150000, "warpAlign": 0.75, "warpCone": 10, "warpExit": 100, "warpBrake": 0.5, "approach": 50 }) }
 
-/// the content a HELLO carries: the rules of flight, two ores, a drill, a hull, a race and its home, a belt of ore Икс;
+/// the content a HELLO carries: the rules of flight, two ores, a drill, a hull, a race and its home, a belt of ore Икс, a field of ore Эм
+/// only miners dig;
 /// a pirate's hull (npc), its gun and a scrambler; a fighter's: two frigates (Клинок: three big slots, +25 % damage, the
 /// power for a repair and two lasers; Шило: two), a laser, a shield booster, an armour repairer, the skills (the
-/// technique asks Фрегаты I, the barges — Добыча III), two barges (one of another race, cheaper) and the setting «combat» with its levels' pilots
+/// technique asks Фрегаты I, the barges — Добыча III), two barges (one of another race, cheaper) and the setting «combat» with its levels' pilots (the third's — of a cruiser, which nobody sells)
 pub fn content() -> Val {
     j!({
         "setting": [rules(), { "id": "start", "system": "sys", "station": "sys.st1" },
@@ -74,13 +75,15 @@ pub fn content() -> Val {
               "attrs": [{ "id": "hand", "name": "Сноровка" }, { "id": "will", "name": "Выдержка" }, { "id": "calc", "name": "Расчёт" }] },
             { "id": "combat", "gate": "npc.gate", "bunker": "npc.bunker", "gateRange": 2500, "levels": [
                 { "lv": 1, "pilot": { "fleet": "frigate", "skills": { "lasers": 1, "shield": 1 }, "tech": 2 } },
-                { "lv": 2, "pilot": { "fleet": "frigate", "skills": { "lasers": 2, "shield": 2 }, "tech": 2 } }
+                { "lv": 2, "pilot": { "fleet": "frigate", "skills": { "lasers": 2, "shield": 2 }, "tech": 2 } },
+                { "lv": 3, "pilot": { "fleet": "cruiser", "skills": { "lasers": 3, "shield": 3 }, "tech": 3 } }
             ] },
             { "id": "pirates", "orbit": 1500 }],
         "type": [
             { "id": "ore.x", "cat": "ore", "name": "Руда Икс", "volume": 1 },
             { "id": "ore.y", "cat": "ore", "name": "Руда Игрек", "volume": 1 },
             { "id": "ore.z", "cat": "ore", "name": "Руда Зет", "volume": 1 },
+            { "id": "ore.m", "cat": "ore", "name": "Руда Эм", "volume": 1 },
             { "id": "mod.drill", "cat": "module", "name": "Бур", "short": "Бур", "volume": 5, "yield": 10, "range": 12000, "cycle": 5, "slot": "big", "power": 15, "cpu": 20 },
             { "id": "hull.t", "cat": "hull", "name": "Таран", "volume": 1000, "cargo": 100 },
             { "id": "npc.raider", "cat": "hull", "name": "Налётчик", "cls": "пиратский фрегат", "npc": true, "volume": 1000 },
@@ -110,16 +113,18 @@ pub fn content() -> Val {
         ],
         "race": [{ "id": "earth", "name": "Земляне", "home": "sys.st1", "hull": "hull.t" }],
         "system": [{ "id": "sys", "name": "Система" }],
-        "belt": [{ "id": "sys.b1", "name": "Пояс", "system": "sys", "ores": { "ore.x": 1, "ore.z": 1 } }]
+        "belt": [{ "id": "sys.b1", "name": "Пояс", "system": "sys", "ores": { "ore.x": 1, "ore.z": 1 } },
+            { "id": "sys.b2", "name": "Поле рудокопов", "system": "sys", "count": 0.1, "mine": ["miner"], "ores": { "ore.m": 1 } }]
     })
 }
 
-/// the clans a HELLO carries: one, its agents at the home station (levels 1–2 offered, 3 not yet)
+/// the clans a HELLO carries: one at the home station, its agents' levels 1–2 for miners and 3 for barges (its missions
+/// with a mine of their own); another at a station of its own, with no shop
 pub fn clans() -> Val {
     j!([{ "id": "earth", "name": "Литейщики", "race": "earth", "station": "sys.st1", "lean": "добыча", "money": ["слиток", "слитка", "слитков", "слитки"], "agents": [
-        { "level": 1, "name": "Мастер", "need": 0, "open": true, "volume": 260, "reward": 100, "min": 15 },
-        { "level": 2, "name": "Плавильщик", "need": 1, "open": true, "volume": 380, "reward": 200, "min": 20 },
-        { "level": 3, "name": "Старшина", "need": 3, "open": false, "volume": 1230, "reward": 450, "min": 30 }
+        { "level": 1, "name": "Мастер", "need": 0, "open": true, "volume": 260, "reward": 100, "min": 15, "fleet": "miner" },
+        { "level": 2, "name": "Плавильщик", "need": 1, "open": true, "volume": 380, "reward": 200, "min": 20, "fleet": "miner" },
+        { "level": 3, "name": "Старшина", "need": 3, "open": true, "volume": 1230, "reward": 450, "min": 30, "fleet": "barge", "place": true }
     ], "shop": [
         { "type": "hull.f", "price": 800, "needs": [["frig", 1], ["tech-earth", 1]] },
         { "type": "hull.f2", "price": 600, "needs": [["frig", 1], ["tech-earth", 1]] },
@@ -133,7 +138,10 @@ pub fn clans() -> Val {
         { "type": "book.lasers", "price": 100, "needs": [] }, { "type": "book.shield", "price": 100, "needs": [] },
         { "type": "book.armor", "price": 100, "needs": [] }, { "type": "book.frig", "price": 100, "needs": [] },
         { "type": "book.tech-earth", "price": 300, "needs": [] }
-    ] }])
+    ] }, { "id": "water", "name": "Поток", "race": "water", "station": "sys.st2", "lean": "добыча", "money": ["капля", "капли", "капель", "капли"], "agents": [
+        { "level": 1, "name": "Ручей", "need": 0, "open": true, "volume": 260, "reward": 100, "min": 15, "fleet": "miner" },
+        { "level": 3, "name": "Омут", "need": 3, "open": true, "volume": 1230, "reward": 450, "min": 30, "fleet": "barge", "place": true }
+    ], "shop": [] }])
 }
 
 fn celestials() -> Val {
