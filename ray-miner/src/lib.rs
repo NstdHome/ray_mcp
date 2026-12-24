@@ -36,7 +36,7 @@
 //   let work = m.switch();                       // work.set(Work::Fight) — to the combat missions once it may
 //   let (code, summary) = m.run().await;
 use ray_client::protocol::err;
-use ray_client::{code, secs, val, CallError, Client, Mission, Options, State, Thing};
+use ray_client::{code, run_url, secs, val, CallError, Client, Clock, Look, Mission, Options, State, Thing};
 
 pub mod crew;
 pub mod grow;
@@ -45,7 +45,7 @@ use ray_proto::Val;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::watch;
 
 #[derive(Clone, Debug)]
@@ -58,6 +58,8 @@ pub struct MinerOptions {
     pub belt: Option<String>,
     /// the cargo's share at which it flies home, 0.05…1
     pub full: f64,
+    /// dig only this ore while there is no mission (ore.cinnabar); none — whatever is nearest
+    pub ore: Option<String>,
     /// one trip and out
     pub once: bool,
     /// out after so long (None — no end)
@@ -74,8 +76,11 @@ pub struct MinerOptions {
     /// no rocks in the belts it may mine: how long it waits docked before it looks again (the game's time)
     pub rest: Duration,
     /// the world's pace: the game's seconds a second of the wall (1 — a server; a simulation runs faster): the bot's
-    /// waits and pauses are the game's time
+    /// waits and pauses are the game's time (a sandbox's world tells its own; one that waits for the bot — turns=1 in the
+    /// address — goes by the bot's waits: ray-client clock.rs)
     pub pace: f64,
+    /// the clock it lives by; None — as the address and the pace say
+    pub clock: Option<Clock>,
     /// its work at the start: mining or fighting (switched on the way: Miner::switch)
     pub work: Work,
     /// docked, it grows the pilot toward its work's ship (books, skills, the ship, the modules)
@@ -93,8 +98,8 @@ pub struct MinerOptions {
 }
 impl Default for MinerOptions {
     fn default() -> MinerOptions {
-        MinerOptions { url: "ws://127.0.0.1:8771/ws".into(), key: String::new(), pilot: None, belt: None, full: 0.95, once: false, max: None, lang: None, keep: KEEP, claims: Claims::default(), missions: true, hide: HIDE, rest: REST,
-            pace: 1.0, work: Work::Mine, grow: true, ahead: false, tokens: true, kinds: vec!["clear".into(), "guard".into()], retreat: RETREAT }
+        MinerOptions { url: "ws://127.0.0.1:8771/ws".into(), key: String::new(), pilot: None, belt: None, ore: None, full: 0.95, once: false, max: None, lang: None, keep: KEEP, claims: Claims::default(), missions: true, hide: HIDE, rest: REST,
+            pace: 1.0, clock: None, work: Work::Mine, grow: true, ahead: false, tokens: true, kinds: vec!["clear".into(), "guard".into()], retreat: RETREAT }
     }
 }
 
@@ -219,7 +224,8 @@ pub struct Summary {
 #[derive(Clone, Debug)]
 pub struct News {
     pub n: u64,
-    pub at: Instant,
+    /// the game's seconds by the bot's clock
+    pub at: f64,
     pub text: String,
     pub big: bool,
 }
@@ -300,7 +306,9 @@ pub struct Miner {
     pub o: MinerOptions,
     pub summary: Summary,
     pub log: Box<dyn Fn(&str) + Send + Sync>,
-    deadline: Option<Instant>,
+    pub clock: Clock,
+    // by its clock, as the times below
+    deadline: Option<f64>,
     // the belts found with nothing for it: (belt, ore) — a mission's ore; "" — no rock at all it may mine
     empty_belts: HashSet<(String, String)>,
     home: Option<String>,
@@ -315,9 +323,9 @@ pub struct Miner {
     // what each agent asked last: (clan, level) — the ore and the units (the next mission of its level is alike)
     asks: HashMap<(String, i64), (String, i64)>,
     // the ores found mined out in every belt it may mine, and when
-    out: HashMap<String, Instant>,
+    out: HashMap<String, f64>,
     // the mission's ore is out: the one dug meanwhile, since when
-    aside: Option<(String, Instant)>,
+    aside: Option<(String, f64)>,
     // the pilot's other ships, as last seen: the hull — the station it is parked at
     berths: HashMap<String, String>,
     // the stations with no agents, said once
@@ -328,7 +336,7 @@ pub struct Miner {
     // the combat kinds asked so far (the next in turn)
     turn: usize,
     // the growth's refusals said once (a thing the server would not sell, fit…)
-    refused: HashMap<String, Instant>,
+    refused: HashMap<String, f64>,
     live: Arc<Mutex<Live>>,
 }
 
@@ -337,12 +345,14 @@ fn place_key(p: &ray_client::Place) -> String { format!("место {}", p.id) }
 
 impl Miner {
     pub fn new(o: MinerOptions) -> Miner {
-        let deadline = o.max.map(|d| Instant::now() + d);
-        let o = MinerOptions { full: o.full.clamp(0.05, 1.0), keep: o.keep.clamp(0.2, 0.9), retreat: o.retreat.clamp(0.1, 0.9), ..o };
+        let clock = o.clock.clone().unwrap_or_else(|| Clock::of(&o.url, o.pace));
+        let deadline = o.max.map(|d| clock.now() + d.as_secs_f64() * clock.pace());
+        // (a sandbox's run: a bot back after a break comes to the same world)
+        let o = MinerOptions { url: run_url(&o.url), full: o.full.clamp(0.05, 1.0), keep: o.keep.clamp(0.2, 0.9), retreat: o.retreat.clamp(0.1, 0.9), ..o };
         let n = MINERS.fetch_add(1, Ordering::Relaxed);
         let work = Arc::new(watch::channel(o.work).0);
         Miner {
-            o, summary: Summary::default(), log: Box::new(|m| println!("{} {m}", now_s())), deadline, empty_belts: HashSet::new(), home: None, seen: 0, raid_seen: 0,
+            o, summary: Summary::default(), log: Box::new(|m| println!("{} {m}", now_s())), clock, deadline, empty_belts: HashSet::new(), home: None, seen: 0, raid_seen: 0,
             stop: Arc::new(watch::channel(false).0), n, stock: Default::default(), asks: HashMap::new(), out: HashMap::new(), aside: None, berths: HashMap::new(), no_agents: HashSet::new(), resting: false,
             work, turn: 0, refused: HashMap::new(), live: Arc::default(),
         }
@@ -364,8 +374,10 @@ impl Miner {
         let mut l = self.live.lock().unwrap();
         l.told += 1;
         let n = l.told;
-        l.news.push_back(News { n, at: Instant::now(), text: text.into(), big });
+        l.news.push_back(News { n, at: self.clock.now(), text: text.into(), big });
         while l.news.len() > NEWS_KEPT { l.news.pop_front(); }
+        // (its commander looks at it now: the world that waits for them goes no further)
+        if big { self.clock.halt(); }
     }
     // docked: the pilot as it is now for the ones that look (live); its goal reached — news once
     pub(crate) fn look(&self, c: &Client) {
@@ -382,11 +394,19 @@ impl Miner {
     pub fn id(&self) -> u64 { self.n }
     fn stopped(&self) -> bool { *self.stop.borrow() }
     // a pause that a stop cuts short: false — stopped
-    async fn pause(&self, d: Duration) -> bool {
+    async fn pause(&self, c: &Client, d: Duration) -> bool {
         let mut stop = self.stop.subscribe();
         tokio::select! {
-            _ = tokio::time::sleep(d) => !self.stopped(),
+            _ = c.sleep(d) => !self.stopped(),
             _ = stop.wait_for(|s| *s) => false,
+        }
+    }
+    // the same with no connection: the wall's time
+    async fn rest(&self, d: Duration) {
+        let mut stop = self.stop.subscribe();
+        tokio::select! {
+            _ = tokio::time::sleep(d) => {}
+            _ = stop.wait_for(|s| *s) => {}
         }
     }
     fn say(&self, m: impl AsRef<str>) {
@@ -394,26 +414,31 @@ impl Miner {
         (self.log)(m.as_ref());
     }
     /// so many seconds of the game: the wall's time at the world's pace
-    pub(crate) fn game(&self, s: f64) -> Duration { secs(s / self.o.pace.clamp(1e-3, 1e4)) }
-    fn left(&self) -> Duration { self.deadline.map(|d| d.saturating_duration_since(Instant::now())).unwrap_or(Duration::MAX) }
+    pub(crate) fn game(&self, s: f64) -> Duration { self.clock.wait_for(s) }
+    // so many seconds of the game since a moment of its clock
+    pub(crate) fn since(&self, t: f64) -> f64 { self.clock.now() - t }
+    fn left(&self) -> Duration { self.deadline.map(|d| self.clock.wait_for((d - self.clock.now()).max(0.0))).unwrap_or(Duration::MAX) }
 
-    // wait for a condition, no longer than the miner has left; a raid on the ship cuts it short (Stop::Raid)
-    async fn wait(&self, c: &Client, cond: impl Fn(&State) -> bool, t: Duration) -> Result<(), Stop> {
+    // wait for what the game tells (Look::News), no longer than the miner has left; a raid on the ship cuts it
+    // short (Stop::Raid)
+    async fn wait(&self, c: &Client, cond: impl Fn(&State) -> bool, t: Duration) -> Result<(), Stop> { self.wait_for(c, cond, t, Look::News).await }
+    async fn wait_for(&self, c: &Client, cond: impl Fn(&State) -> bool, t: Duration, look: Look) -> Result<(), Stop> {
         let seen = self.raid_seen;
-        self.wait_as(c, move |s: &State| cond(s) || Miner::raid_in(s, seen).is_some(), t).await?;
+        self.wait_out(c, move |s: &State| cond(s) || Miner::raid_in(s, seen).is_some(), t, look).await?;
         match Miner::raid_in(&c.state(), seen) {
             Some(why) => Err(Stop::Raid(why)),
             None => Ok(()),
         }
     }
     // wait for a condition whatever happens around (away from a raid)
-    async fn wait_as(&self, c: &Client, cond: impl Fn(&State) -> bool, t: Duration) -> Result<(), Stop> {
+    async fn wait_as(&self, c: &Client, cond: impl Fn(&State) -> bool, t: Duration) -> Result<(), Stop> { self.wait_out(c, cond, t, Look::News).await }
+    pub(crate) async fn wait_out(&self, c: &Client, cond: impl Fn(&State) -> bool, t: Duration, look: Look) -> Result<(), Stop> {
         if self.stopped() { return Err(Stop::Done(STOPPED)); }
         let left = self.left();
         if left.is_zero() { return Err(Stop::Done("время вышло")); }
         let mut stop = self.stop.subscribe();
         tokio::select! {
-            r = c.until(cond, t.min(left)) => match r {
+            r = c.until_for(cond, t.min(left), look) => match r {
                 Ok(()) => Ok(()),
                 Err(e) if e.is(code::TIMEOUT) && self.left().is_zero() => Err(Stop::Done("время вышло")),
                 Err(e) => Err(e.into()),
@@ -422,8 +447,9 @@ impl Miner {
         }
     }
     // the same, out of time — false (not an error)
-    async fn wait_up_to(&self, c: &Client, cond: impl Fn(&State) -> bool, t: Duration) -> Result<bool, Stop> {
-        match self.wait_as(c, cond, t).await {
+    async fn wait_up_to(&self, c: &Client, cond: impl Fn(&State) -> bool, t: Duration) -> Result<bool, Stop> { Miner::in_time(self.wait_as(c, cond, t).await) }
+    fn in_time(r: Result<(), Stop>) -> Result<bool, Stop> {
+        match r {
             Ok(()) => Ok(true),
             Err(Stop::Err(e)) if e.is(code::TIMEOUT) => Ok(false),
             Err(e) => Err(e),
@@ -545,8 +571,9 @@ impl Miner {
     /// The mission the miner works for (missions on, one taken): its ore, the units still to bring — the hangar of its
     /// station counted off when the miner was last docked there —, the clan's station (not known — home), the agent's belt.
     pub fn goal(&self, s: &State, home: &str) -> Option<Goal> {
-        if !self.o.missions { return None; }
-        let m = s.mission().filter(|m| !m.is_combat())?;
+        let Some(m) = s.mission().filter(|m| self.o.missions && !m.is_combat()) else {
+            return self.o.ore.clone().map(|ore| Goal { ore, need: i64::MAX, place: false, station: home.to_string(), belt: String::new() });
+        };
         let station = s.clan(&m.clan).map(|k| k.station).unwrap_or_else(|| home.to_string());
         let stocked = if self.stock.0 == station { self.stock.1.get(&m.ore).copied().unwrap_or(0) } else { 0 };
         Some(Goal { need: (m.qty - stocked).max(0), place: m.has_place(), ore: m.ore, station, belt: m.belt })
@@ -556,7 +583,7 @@ impl Miner {
     pub fn aim(&mut self, s: &State, goal: Option<&Goal>) -> Option<Goal> {
         let g = goal?;
         let Some((ore, since)) = self.aside.clone() else { return Some(g.clone()) };
-        if ore == g.ore || since.elapsed() >= self.game(ASIDE) || self.choose_rock(s, Some(&g.ore)).0.is_some() {
+        if ore == g.ore || self.since(since) >= ASIDE || self.choose_rock(s, Some(&g.ore)).0.is_some() {
             self.aside = None;
             self.empty_belts.retain(|(_, o)| *o != g.ore);
             return Some(g.clone());
@@ -566,9 +593,9 @@ impl Miner {
     /// The mission's ore found out in every belt: another one to dig meanwhile, for the missions to come — what this
     /// clan's other agents asked, else the commonest one of the belts it may mine. None — there is none (it rests).
     pub fn dig_aside(&mut self, s: &State, goal: &Goal) -> Option<String> {
-        self.out.insert(goal.ore.clone(), Instant::now());
+        self.out.insert(goal.ore.clone(), self.clock.now());
         // (the one dug meanwhile is out too)
-        if self.aside.take().is_some() || self.o.belt.is_some() { return None; }
+        if self.aside.take().is_some() || self.o.belt.is_some() || (self.o.ore.is_some() && s.mission().is_none()) { return None; }
         let clan = s.mission().map(|m| m.clan).unwrap_or_default();
         let there = |o: &str| o != goal.ore && !self.is_out(o) && s.belts_with(o).iter().any(|b| s.belt_open(b) && !self.emptied(b, Some(o)));
         let mut asked: Vec<(&(String, i64), &String)> = self.asks.iter().filter(|(k, (o, _))| k.0 == clan && there(o)).map(|(k, (o, _))| (k, o)).collect();
@@ -586,10 +613,10 @@ impl Miner {
             }
             all.into_iter().max_by(|a, b| a.1.total_cmp(&b.1).then(b.0.cmp(&a.0))).map(|x| x.0)
         })?;
-        self.aside = Some((ore.clone(), Instant::now()));
+        self.aside = Some((ore.clone(), self.clock.now()));
         Some(ore)
     }
-    fn is_out(&self, ore: &str) -> bool { self.out.get(ore).is_some_and(|t| t.elapsed() < self.game(OUT)) }
+    fn is_out(&self, ore: &str) -> bool { self.out.get(ore).is_some_and(|t| self.since(*t) < OUT) }
     // in a belt: the ores in sight are out no more
     fn seen_ores(&mut self, s: &State) {
         if self.out.is_empty() { return; }
@@ -676,7 +703,7 @@ impl Miner {
                 // (its belt lies lower than the key may fly: the next agent down)
                 Err(e) if e.is(err::KEY_LIMIT) => {
                     self.say(format!("Агент «{}»: задание не для этого ключа — {}", a.name, e.message));
-                    if self.refused.insert(format!("агент {}", a.name), Instant::now()).is_none() { self.news(format!("Не взял задание «{}»: {}", a.name, e.message), true); }
+                    if self.refused.insert(format!("агент {}", a.name), self.clock.now()).is_none() { self.news(format!("Не взял задание «{}»: {}", a.name, e.message), true); }
                 }
                 Err(e) => return Err(e.into()),
             }
@@ -790,7 +817,7 @@ impl Miner {
         c.call("Ship", "keepAtRange", val!({ "target": rock.id, "range": keep.round() })).await?;
         if d > want {
             let d2 = dist.clone();
-            self.wait(c, move |s| d2(s).is_none_or(|d| d <= want), self.game(120.0)).await?;
+            self.wait_for(c, move |s| d2(s).is_none_or(|d| d <= want), self.game(120.0), Look::Near(rock.key.clone(), want)).await?;
             if dist(&c.state()).is_none() { self.say("Астероид пропал из обзора"); return Ok(()); }
         }
         if !c.state().is_locked(rock.id) {
@@ -911,7 +938,7 @@ impl Miner {
         let hide = if lost { Duration::ZERO } else { self.game(self.o.hide.as_secs_f64()).min(self.left()) };
         if !hide.is_zero() {
             self.say(format!("Жду на станции {} с, пока пираты уйдут", secs_text(hide)));
-            if !self.pause(hide).await { return Err(Stop::Done(STOPPED)); }
+            if !self.pause(c, hide).await { return Err(Stop::Done(STOPPED)); }
         }
         Ok(())
     }
@@ -984,7 +1011,7 @@ impl Miner {
                 if self.resting {
                     let rest = self.game(self.o.rest.as_secs_f64()).min(self.left());
                     self.say(format!("Жду на станции {} с, пока отрастут камни", secs_text(rest)));
-                    if !self.pause(rest).await { return Err(Stop::Done(STOPPED)); }
+                    if !self.pause(c, rest).await { return Err(Stop::Done(STOPPED)); }
                     self.summary.rests += 1;
                     self.resting = false;
                     self.empty_belts.clear();
@@ -1084,7 +1111,7 @@ impl Miner {
                 Err(Stop::Err(e)) if !e.is(code::DISCONNECTED) && !FATAL.contains(&e.code.as_str()) && errors < 20 => {
                     errors += 1;
                     self.say(format!("Помеха: {} — начинаю шаг заново", e));
-                    if !self.pause(self.game(2.0)).await { return Err(Stop::Done(STOPPED)); }
+                    if !self.pause(c, self.game(2.0)).await { return Err(Stop::Done(STOPPED)); }
                 }
                 Err(e) => return Err(e),
             }
@@ -1104,14 +1131,14 @@ impl Miner {
         let (mut backoff, mut code) = (1.0, 0);
         loop {
             if self.stopped() { self.summary.reason = STOPPED.into(); break; }
-            let c = match Client::connect_with(&self.o.url, Options { lang: self.o.lang.clone(), ..Options::default() }).await {
+            let c = match Client::connect_with(&self.o.url, Options { lang: self.o.lang.clone(), clock: Some(self.clock.clone()), ..Options::default() }).await {
                 Ok(c) => c,
                 Err(e) if e.is(code::VERSION) => { self.say(format!("Ошибка: {e}")); self.summary.reason = e.code; code = 1; break; }
                 Err(e) => {
                     if self.left().is_zero() { self.summary.reason = "время вышло".into(); break; }
                     self.summary.reconnects += 1;
                     self.say(format!("Нет связи: {e} — переподключаюсь через {backoff} с"));
-                    self.pause(secs(backoff).min(self.left())).await;
+                    self.rest(secs(backoff).min(self.left())).await;
                     backoff = (backoff * 2.0).min(30.0);
                     continue;
                 }
@@ -1136,7 +1163,7 @@ impl Miner {
                     if self.left().is_zero() { self.summary.reason = "время вышло".into(); break; }
                     self.summary.reconnects += 1;
                     self.say(format!("Сбой: {e} — переподключаюсь"));
-                    self.pause(secs(1.0)).await;
+                    self.rest(secs(1.0)).await;
                 }
             }
         }

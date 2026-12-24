@@ -15,7 +15,7 @@
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use ray_proto::mirror::{MShip, Mirror};
-use ray_proto::motion::{dist, Id, Mode, Rules, Target, V3};
+use ray_proto::motion::{dist, len, Id, Mode, Rules, Target, TICK, V3};
 use ray_proto::protocol::{refusal_of, with_param, ClassSchema, Pkt, CALLS_PER_SECOND, CLOSE_VERSION, PROTOCOL_VERSION, VERSION_PARAM};
 use ray_proto::val::Val;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -26,7 +26,9 @@ use tokio_tungstenite::tungstenite::Message;
 
 pub use ray_proto::{self, protocol, val};
 
+pub mod clock;
 pub mod mock;
+pub use clock::{in_lab, key_for, run_url, Clock, Gate, LAB_KEY};
 
 /// The client's own error codes (the server's are ray-proto protocol.rs err).
 pub mod code {
@@ -136,6 +138,18 @@ pub struct Thing {
     pub ore: String,
     /// a ship's strength: shield, armour, structure, each the share of its whole (none — not a ship)
     pub hp: Option<ray_proto::protocol::Hp>,
+}
+
+/// What a wait looks out for, where the world waits for the bot (in the game a condition is looked at as things come): how
+/// far the world may be let go before the condition is looked at again.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Look {
+    /// every tick: anything
+    Tick,
+    /// till there is news: what the game tells — a hold filled, a lock, a warp begun or ended, a raid
+    News,
+    /// the ship within so many metres of a thing (its key): as long as it cannot be there yet, and at any news
+    Near(String, f64),
 }
 
 /// A pilot in the account's training: has it a place, how many levels its queue holds.
@@ -371,8 +385,13 @@ pub struct State {
     pub closed: Option<(u16, String)>,
     pub pongs: Vec<f64>,
     pong_at: Instant,
-    resync_at: Option<Instant>,
+    // turns ended (the world waits for the bot: Client::turn)
+    turns: u64,
+    // by Client::beat
+    resync_at: Option<f64>,
     auto_resync: bool,
+    clock: Clock,
+    began: Instant,
     next_call: u32,
     pending: HashMap<u32, oneshot::Sender<Result<Val, CallError>>>,
     out: mpsc::UnboundedSender<Wire>,
@@ -382,6 +401,18 @@ impl State {
     pub fn find(&self, cls: &str) -> Option<&Obj> { self.objects.values().find(|o| o.cls == cls) }
     pub fn all(&self, cls: &str) -> Vec<&Obj> { self.objects.values().filter(|o| o.cls == cls).collect() }
     pub fn obj(&self, id: Option<i64>) -> Option<&Obj> { id.and_then(|i| u32::try_from(i).ok()).and_then(|i| self.objects.get(&i)) }
+    /// the sandbox's run this world is (HELLO's info.lab); None — the game
+    pub fn lab(&self) -> Option<LabRun> {
+        let l = self.info.get("lab")?;
+        let word = |k: &str| l.get(k).and_then(Val::as_str).unwrap_or("").to_string();
+        Some(LabRun { task: word("task"), name: word("name"), goal: word("goal"), count: word("count"), end: l.get("end").and_then(Val::as_f64).unwrap_or(0.0) * TICK })
+    }
+    /// the sandbox's last words: its run is over (the count and the run's id in them) or stopped
+    pub fn lab_over(&self) -> Option<String> {
+        let k = self.kicked.as_ref()?;
+        k.get("key").and_then(Val::as_str).filter(|k| k.starts_with("lab."))?;
+        Some(k.get("text").and_then(Val::as_str).unwrap_or("").to_string())
+    }
     pub fn lobby(&self) -> Option<&Obj> { self.find("Lobby") }
     pub fn account(&self) -> Option<&Obj> { self.find("Account") }
     pub fn pilot(&self) -> Option<&Obj> { self.find("Pilot") }
@@ -558,6 +589,16 @@ impl State {
     /// from the own ship (docked — the station) to a thing's surface, m (infinite — nothing to measure from)
     pub fn distance_to(&self, t: &Thing) -> f64 { self.origin().map(|(p, r)| surface(p, r, t.pos, t.radius)).unwrap_or(f64::INFINITY) }
 
+    /// The ticks before which the own ship cannot be within so many metres of a thing (both at their top speed towards each
+    /// other); 0 — it is there, or there is nothing to tell by.
+    pub fn ticks_to(&self, key: &str, m: f64) -> u64 {
+        let Some(t) = self.thing(key) else { return 0 };
+        let top = |id: Id| self.mirror.ship(id).map_or(0.0, |s| s.craft.vmax.max(len(s.craft.vel)));
+        let v = self.me().map_or(0.0, top) + top(t.id);
+        let gap = self.distance_to(&t) - m;
+        if v > 0.0 && gap.is_finite() && gap > 0.0 { (gap / v / TICK).floor() as u64 } else { 0 }
+    }
+
     /// the cargo's items: (stack id, type, qty)
     pub fn items(inv: Option<&Obj>) -> Vec<(String, String, i64)> {
         let list = inv.and_then(|i| i.get("items")).and_then(Val::as_list).unwrap_or(&[]);
@@ -695,6 +736,12 @@ impl State {
                 let rules = self.setting("rules").cloned().unwrap_or(Val::Null);
                 self.mirror = Mirror::new(Rules::from_setting(|k| rules.get(k).and_then(Val::as_f64)));
                 self.system = None;
+                // the sandbox's world: where it is, how fast it goes
+                if let Some(l) = self.info.get("lab") {
+                    let time = self.info.get("time").and_then(Val::as_f64).unwrap_or(0.0);
+                    if self.clock.takes_turns() { self.clock.came((time / TICK).round() as u64); }
+                    if let Some(p) = l.get("pace").and_then(Val::as_f64) { self.clock.set_pace(p); }
+                }
             }
             Pkt::Add { id, class, state } => {
                 let cls = self.schema.get(class as usize).map(|s| s.name.clone()).unwrap_or_default();
@@ -755,6 +802,10 @@ impl State {
             Pkt::Ping { n } => self.send(&Pkt::Pong { n }),
             Pkt::Pong { n } => {
                 self.pong_at = Instant::now();
+                if self.clock.takes_turns() && n >= 1.0 {
+                    self.clock.came(n as u64);
+                    self.turns += 1;
+                }
                 self.pongs.push(n);
                 if self.pongs.len() > 100 { self.pongs.remove(0); }
             }
@@ -764,14 +815,16 @@ impl State {
 
     // the flight went another way than the server's: the whole view anew (Ship.resync; the server allows it once in 2 s)
     fn resync(&mut self) {
-        if !self.auto_resync || self.resync_at.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) { return; }
+        if !self.auto_resync || self.resync_at.is_some_and(|t| self.beat() - t < 2.0) { return; }
         let Some(ship) = self.ship().filter(|s| s.int("entity").is_some()) else { return };
         let Some(method) = self.schema.get(ship.class as usize).and_then(|c| c.rpc.iter().position(|m| m == "resync")) else { return };
         let (id, method) = (ship.id, method as u32);
-        self.resync_at = Some(Instant::now());
+        self.resync_at = Some(self.beat());
         let call = self.call_id();
         self.send(&Pkt::Call { call, id, method, args: Val::map() });
     }
+    // the seconds the server's budgets are counted in: the wall's, the world's where it takes turns
+    fn beat(&self) -> f64 { if self.clock.takes_turns() { self.clock.now() } else { self.began.elapsed().as_secs_f64() } }
     fn call_id(&mut self) -> u32 {
         self.next_call += 1;
         self.next_call
@@ -798,6 +851,17 @@ enum Wire {
     Close,
 }
 
+/// A run of the sandbox: its task, in the connection's language what is to be done and how it is counted, and how many of
+/// the game's seconds it lasts.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LabRun {
+    pub task: String,
+    pub name: String,
+    pub goal: String,
+    pub count: String,
+    pub end: f64,
+}
+
 /// How to connect.
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -811,10 +875,12 @@ pub struct Options {
     pub connect_timeout: Duration,
     /// the flight found to differ — the view asked anew by itself (Ship.resync)
     pub resync: bool,
+    /// the time the bot lives by (clock.rs), its own over its connections; None — as the address says
+    pub clock: Option<Clock>,
 }
 impl Default for Options {
     fn default() -> Options {
-        Options { from: None, lang: None, calls_per_second: CALLS_PER_SECOND - 5, call_timeout: secs(20.0), connect_timeout: secs(10.0), resync: true }
+        Options { from: None, lang: None, calls_per_second: CALLS_PER_SECOND - 5, call_timeout: secs(20.0), connect_timeout: secs(10.0), resync: true, clock: None }
     }
 }
 
@@ -824,8 +890,9 @@ pub struct Client {
     state: Arc<Mutex<State>>,
     out: mpsc::UnboundedSender<Wire>,
     changed: Arc<Notify>,
-    sent: Arc<tokio::sync::Mutex<VecDeque<Instant>>>,
+    sent: Arc<tokio::sync::Mutex<VecDeque<f64>>>,
     opts: Options,
+    clock: Clock,
 }
 
 pub fn secs(s: f64) -> Duration { Duration::from_secs_f64(s) }
@@ -856,6 +923,7 @@ impl Client {
     }
     pub async fn connect_with(url: &str, opts: Options) -> Result<Client, CallError> {
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let clock = opts.clock.clone().unwrap_or_else(|| Clock::of(url, 1.0));
         let mut url = with_param(url, VERSION_PARAM, &PROTOCOL_VERSION.to_string());
         if let Some(l) = &opts.lang { url = with_param(&url, "lang", l); }
         let offline = |why: String| CallError::own(code::OFFLINE, "net.offline", format!("Нет связи с сервером {url}: {why}"));
@@ -886,8 +954,11 @@ impl Client {
             closed: None,
             pongs: vec![],
             pong_at: Instant::now(),
+            turns: 0,
             resync_at: None,
             auto_resync: opts.resync,
+            clock: clock.clone(),
+            began: Instant::now(),
             next_call: 0,
             pending: HashMap::new(),
             out: out.clone(),
@@ -926,9 +997,9 @@ impl Client {
             drop(s);
             ch.notify_waiters();
         });
-        let c = Client { state, out, changed, sent: Arc::default(), opts };
+        let c = Client { state, out, changed, sent: Arc::default(), opts, clock };
         // connected once the Lobby is here: it comes in a packet of its own after HELLO, and the login is its call
-        c.wait(|s| s.lobby().is_some() || s.closed.is_some(), c.opts.connect_timeout).await;
+        c.wait_here(|s| s.lobby().is_some() || s.closed.is_some(), c.opts.connect_timeout).await;
         let (closed, hello, lobby) = { let s = c.state(); (s.closed.clone(), !s.schema.is_empty(), s.lobby().is_some()) };
         if !lobby {
             c.close();
@@ -960,16 +1031,59 @@ impl Client {
                 return;
             }
             n += 1.0;
-            self.send(&Pkt::Ping { n });
+            // (a sandbox that waits for the bot would take a number ahead of its world for a turn)
+            self.send(&Pkt::Ping { n: if self.clock.takes_turns() { 0.0 } else { n } });
         }
     }
 
     /// what the connection knows now (hold it briefly: the frames wait while it is held)
     pub fn state(&self) -> MutexGuard<'_, State> { self.state.lock().unwrap() }
 
-    /// wait till cond holds (false — not in time)
-    pub async fn wait(&self, cond: impl Fn(&State) -> bool, timeout: Duration) -> bool {
-        let end = tokio::time::Instant::now() + timeout;
+    /// the time the bot lives by
+    pub fn clock(&self) -> &Clock { &self.clock }
+    /// wait till cond holds (false — not in time); where the world waits for the bot — the world let go till then
+    pub async fn wait(&self, cond: impl Fn(&State) -> bool, timeout: Duration) -> bool { self.wait_for(cond, timeout, Look::Tick).await }
+    /// the same, the world let go as far as it may before the condition can hold (Look): fewer exchanges, the same moment
+    pub async fn wait_for(&self, cond: impl Fn(&State) -> bool, timeout: Duration, look: Look) -> bool {
+        if !self.clock.takes_turns() { return self.wait_here(cond, timeout).await; }
+        let end = self.clock.now() + timeout.as_secs_f64();
+        loop {
+            if cond(&self.state()) { return true; }
+            let left = ((end - self.clock.now()) / TICK - 1e-9).ceil();
+            if left < 1.0 || self.closed() { return false; }
+            let step = match &look {
+                Look::Tick => self.clock.step(),
+                Look::News => u64::MAX,
+                Look::Near(key, m) => self.state().ticks_to(key, *m).max(self.clock.step()),
+            };
+            self.turn(self.clock.tick() + step.min(left as u64)).await;
+        }
+    }
+    /// nothing done for so long (of the world's time where it waits for the bot); at once when the connection is gone
+    pub async fn sleep(&self, d: Duration) {
+        if !self.clock.takes_turns() {
+            self.wait_here(|s| s.closed.is_some(), d).await;
+            return;
+        }
+        let end = self.clock.tick().saturating_add((d.as_secs_f64() / TICK - 1e-9).ceil().max(1.0) as u64);
+        while self.clock.tick() < end && !self.closed() { self.turn(end).await; }
+    }
+    /// The world let go to a tick (no further than the clock's gate lets now); back when it is there or has something to
+    /// tell — it is in the state —, or the connection is gone.
+    pub async fn turn(&self, tick: u64) {
+        let n = tokio::select! {
+            n = self.clock.allowed(tick) => n,
+            _ = self.gone() => return,
+        };
+        let was = self.state().turns;
+        self.send(&Pkt::Ping { n: n as f64 });
+        self.wait_here(move |s| s.closed.is_some() || s.turns > was, Duration::MAX).await;
+    }
+    async fn gone(&self) { self.wait_here(|s| s.closed.is_some(), Duration::MAX).await; }
+
+    // the wait by the wall's clock
+    async fn wait_here(&self, cond: impl Fn(&State) -> bool, timeout: Duration) -> bool {
+        let end = tokio::time::Instant::now() + timeout.min(Duration::from_secs(10 * 365 * 86_400));
         loop {
             let n = self.changed.notified();
             tokio::pin!(n);
@@ -979,8 +1093,10 @@ impl Client {
         }
     }
     /// wait till cond holds: not in time — timeout, the connection gone — disconnected
-    pub async fn until(&self, cond: impl Fn(&State) -> bool, timeout: Duration) -> Result<(), CallError> {
-        if self.wait(|s| cond(s) || s.closed.is_some(), timeout).await {
+    pub async fn until(&self, cond: impl Fn(&State) -> bool, timeout: Duration) -> Result<(), CallError> { self.until_for(cond, timeout, Look::Tick).await }
+    /// the same by what it looks out for (wait_for)
+    pub async fn until_for(&self, cond: impl Fn(&State) -> bool, timeout: Duration, look: Look) -> Result<(), CallError> {
+        if self.wait_for(|s| cond(s) || s.closed.is_some(), timeout, look).await {
             if cond(&self.state()) { Ok(()) } else { Err(disconnected()) }
         } else {
             Err(CallError::own(code::TIMEOUT, "net.timeout", format!("Не дождались за {} с", timeout.as_secs())))
@@ -1026,14 +1142,15 @@ impl Client {
         if self.opts.calls_per_second == 0 { return; }
         let mut sent = self.sent.lock().await;
         loop {
-            let now = Instant::now();
-            while sent.front().is_some_and(|t| now.duration_since(*t) >= Duration::from_secs(1)) { sent.pop_front(); }
+            let now = self.state().beat();
+            while sent.front().is_some_and(|t| now - t >= 1.0) { sent.pop_front(); }
             if sent.len() < self.opts.calls_per_second as usize {
                 sent.push_back(now);
                 return;
             }
-            let wait = Duration::from_secs(1).saturating_sub(now.duration_since(*sent.front().unwrap())) + Duration::from_millis(5);
-            tokio::time::sleep(wait).await;
+            let wait = secs((1.0 - (now - sent.front().unwrap())).max(0.0) + 0.005);
+            if self.clock.takes_turns() { self.turn(self.clock.tick() + 1).await; } else { tokio::time::sleep(wait).await; }
+            if self.closed() { return; }
         }
     }
     /// everything the server sent before now is here: a ping and its pong (the server answers in order)
@@ -1043,7 +1160,7 @@ impl Client {
             -(s.call_id() as f64)
         };
         self.send(&Pkt::Ping { n });
-        self.wait(|s| s.pongs.contains(&n) || s.closed.is_some(), secs(10.0)).await
+        self.wait_here(|s| s.pongs.contains(&n) || s.closed.is_some(), secs(10.0)).await
     }
     pub fn send(&self, p: &Pkt) { let _ = self.out.send(Wire::Frame(Bytes::from(p.encode()))); }
     pub fn send_bytes(&self, b: Vec<u8>) { let _ = self.out.send(Wire::Frame(Bytes::from(b))); }

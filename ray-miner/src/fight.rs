@@ -8,7 +8,7 @@
 use crate::grow::{self, Step};
 use crate::{Miner, Stop, Work, STOPPED};
 use ray_client::protocol::err;
-use ray_client::{val, CallError, Client, Mission, State, Thing};
+use ray_client::{val, CallError, Client, Look, Mission, State, Thing};
 use ray_proto::Val;
 use std::time::Duration;
 
@@ -105,7 +105,7 @@ impl Miner {
                 grow::Next::Earn(_) | grow::Next::Wait(..) | grow::Next::Done => return Ok(Grown::Work),
             };
             let key = format!("{step:?}");
-            if self.refused.get(&key).is_some_and(|t| t.elapsed() < self.game(REFUSED_FOR)) { return Ok(Grown::Stuck(format!("прокачка ждёт: {key}"))); }
+            if self.refused.get(&key).is_some_and(|t| self.since(*t) < REFUSED_FOR) { return Ok(Grown::Stuck(format!("прокачка ждёт: {key}"))); }
             let what = {
                 let s = c.state();
                 match &step {
@@ -145,7 +145,7 @@ impl Miner {
                 }
                 Err(e) if e.is(ray_client::code::DISCONNECTED) => return Err(e.into()),
                 Err(e) => {
-                    self.refused.insert(key, std::time::Instant::now());
+                    self.refused.insert(key, self.clock.now());
                     self.say(format!("Прокачка: {what} — не вышло: {}", e.message));
                     self.news(format!("Не вышло: {what} — {}", e.message), true);
                     return Ok(Grown::Stuck(e.message));
@@ -168,7 +168,7 @@ impl Miner {
             if sum < 1 { return Ok(()); }
             (k.id.clone(), sum, k.money_text(sum))
         };
-        if self.refused.get("жетон").is_some_and(|t| t.elapsed() < self.game(REFUSED_FOR)) { return Ok(()); }
+        if self.refused.get("жетон").is_some_and(|t| self.since(*t) < REFUSED_FOR) { return Ok(()); }
         match c.call("Pilot", "trainPay", val!({ "clan": clan.as_str(), "amount": sum })).await {
             Ok(r) => {
                 self.summary.saved += r.get("paid").and_then(Val::as_int).unwrap_or(sum);
@@ -178,7 +178,7 @@ impl Miner {
             }
             Err(e) if e.is(ray_client::code::DISCONNECTED) => Err(e.into()),
             Err(e) => {
-                self.refused.insert("жетон".into(), std::time::Instant::now());
+                self.refused.insert("жетон".into(), self.clock.now());
                 self.say(format!("Жетон обучения: не вышло — {}", e.message));
                 self.news(format!("Жетон обучения: не вышло — {}", e.message), true);
                 Ok(())
@@ -198,16 +198,17 @@ impl Miner {
             return self.wait_as(c, |s| s.ship().is_some(), self.game(10.0)).await;
         }
         let rest = self.game(self.o.rest.as_secs_f64()).min(self.left());
-        if self.refused.insert(format!("нечем: {why}"), std::time::Instant::now()).is_none() { self.say(format!("Нечем работать: {why} — жду на станции {} с", crate::secs_text(rest))); }
-        if !self.pause(rest).await { return Err(Stop::Done(STOPPED)); }
+        if self.refused.insert(format!("нечем: {why}"), self.clock.now()).is_none() { self.say(format!("Нечем работать: {why} — жду на станции {} с", crate::secs_text(rest))); }
+        if !self.pause(c, rest).await { return Err(Stop::Done(STOPPED)); }
         Ok(())
     }
 
     // a wait while fighting: the condition, the strength run low (Stop::Hurt), out of time — false
-    async fn wait_fight(&self, c: &Client, cond: impl Fn(&State) -> bool, t: Duration) -> Result<bool, Stop> {
+    async fn wait_fight(&self, c: &Client, cond: impl Fn(&State) -> bool, t: Duration) -> Result<bool, Stop> { self.wait_whole(c, cond, t, Look::News).await }
+    async fn wait_whole(&self, c: &Client, cond: impl Fn(&State) -> bool, t: Duration, look: Look) -> Result<bool, Stop> {
         let low = self.o.retreat;
         let hurt = move |s: &State| s.strength().is_some_and(|x| x < low);
-        let ok = self.wait_up_to(c, move |s| cond(s) || hurt(s), t).await?;
+        let ok = Miner::in_time(self.wait_out(c, move |s| cond(s) || hurt(s), t, look).await)?;
         let st = c.state().strength();
         if let Some(x) = st.filter(|x| *x < low) { return Err(Stop::Hurt(format!("прочность {:.0} %", x * 100.0))); }
         Ok(ok)
@@ -242,7 +243,7 @@ impl Miner {
                     self.take_mission(c).await?;
                     if c.state().mission().is_none() {
                         self.say("Агенты не дали боевого задания — жду минуту");
-                        if !self.pause(self.game(60.0).min(self.left())).await { return Err(Stop::Done(STOPPED)); }
+                        if !self.pause(c, self.game(60.0).min(self.left())).await { return Err(Stop::Done(STOPPED)); }
                         continue;
                     }
                 }
@@ -250,7 +251,7 @@ impl Miner {
                 let done_at = { let s = c.state(); s.mission().filter(|m| m.done()).map(|m| Miner::station_of(&s, Some(&m), home)) };
                 if let Some(st) = done_at {
                     if c.state().station_key() == Some(st.as_str()) {
-                        if !self.pause(self.game(60.0).min(self.left())).await { return Err(Stop::Done(STOPPED)); }
+                        if !self.pause(c, self.game(60.0).min(self.left())).await { return Err(Stop::Done(STOPPED)); }
                     } else {
                         self.go_home(c, &st, "Задание выполнено — сдать агенту".into()).await?;
                     }
@@ -359,7 +360,7 @@ impl Miner {
             if let Some(near) = far {
                 c.call("Ship", "orbit", val!({ "target": id, "range": orbit })).await?;
                 let key = t.key.clone();
-                self.wait_fight(c, move |s| s.thing(&key).is_none_or(|x| s.distance_to(&x) <= near), self.game(60.0)).await?;
+                self.wait_whole(c, move |s| s.thing(&key).is_none_or(|x| s.distance_to(&x) <= near), self.game(60.0), Look::Near(t.key.clone(), near)).await?;
                 return Ok(());
             }
             if let Err(e) = c.call("Ship", "lock", val!({ "target": id })).await {
@@ -418,7 +419,7 @@ impl Miner {
             self.say(format!("Первая комната чиста — лечу к воротам «{}», {:.1} км", g.name, d / 1000.0));
             c.call("Ship", "approach", val!({ "target": g.id })).await?;
             let key = g.key.clone();
-            self.wait_fight(c, move |s| s.thing(&key).is_none_or(|t| s.distance_to(&t) <= range * 0.8), self.game(120.0)).await?;
+            self.wait_whole(c, move |s| s.thing(&key).is_none_or(|t| s.distance_to(&t) <= range * 0.8), self.game(120.0), Look::Near(g.key.clone(), range * 0.8)).await?;
         }
         match c.call("Ship", "gate", val!({ "gate": g.id })).await {
             Ok(_) => {
@@ -427,7 +428,7 @@ impl Miner {
                 // there: the first room's gates out of sight, the second's in it
                 let key = g.key.clone();
                 let far = |s: &State| s.my_place().is_some_and(|p| s.distance_to_point(p.pos) >= AT_PLACE);
-                self.wait_fight(c, move |s| s.thing(&key).is_none() && far(s), self.game(30.0)).await?;
+                self.wait_whole(c, move |s| s.thing(&key).is_none() && far(s), self.game(30.0), Look::Tick).await?;
             }
             Err(e) if e.is(ray_client::code::DISCONNECTED) => return Err(e.into()),
             Err(e) => {

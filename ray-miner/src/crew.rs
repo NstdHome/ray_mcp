@@ -13,11 +13,12 @@
 // their ships home.
 use crate::{Claims, Live, Miner, MinerOptions, Stopper, Summary, Work};
 use ray_client::protocol::err;
-use ray_client::{code, secs, val, CallError, Client, Options, State};
+use ray_client::{code, run_url, secs, val, CallError, Client, Clock, Gate, Options, State};
+use ray_proto::motion::TICK;
 use ray_proto::Val;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::task::JoinHandle;
 
 /// where a bot's lines go: the pilot's name, the line
@@ -92,7 +93,13 @@ pub struct Crew {
     hands: Mutex<BTreeMap<String, Hand>>,
     account: tokio::sync::Mutex<Option<Client>>,
     claims: Claims,
-    told_at: Mutex<Instant>,
+    // the time its bots live by (each has a fork of it); where the world waits for them (a sandbox, turns=1) they go no
+    // further than the gate lets: the world stands while the commander thinks, and goes while it waits for a report
+    clock: Clock,
+    gate: Gate,
+    told_at: Mutex<f64>,
+    // the sandbox's run came to its end: its last words
+    over: Mutex<Option<String>>,
 }
 
 fn own(code: &str, m: impl Into<String>) -> CallError { CallError::own(code, "", m) }
@@ -133,19 +140,46 @@ fn done_text(a: &Summary, b: &Summary) -> String {
 }
 
 impl Crew {
-    pub fn new(o: CrewOptions) -> Crew { Crew { o, hands: Mutex::default(), account: Default::default(), claims: Claims::default(), told_at: Mutex::new(Instant::now()) } }
+    pub fn new(o: CrewOptions) -> Crew {
+        // (a sandbox's run: all of its connections come to one world)
+        let o = CrewOptions { url: run_url(&o.url), ..o };
+        let gate = Gate::default();
+        let clock = Clock::of(&o.url, o.pace).with_gate(gate.clone());
+        Crew { o, hands: Mutex::default(), account: Default::default(), claims: Claims::default(), told_at: Mutex::new(clock.now()), clock, gate, over: Mutex::default() }
+    }
+    /// the world waits for the commander (a sandbox, turns=1): it goes on only while a report is waited for
+    pub fn holds_world(&self) -> bool { self.clock.takes_turns() }
+    /// the world's gate: a ship flown by hand beside the bots opens it for its own waits
+    pub fn gate(&self) -> &Gate { &self.gate }
+    // the game's seconds
+    fn now(&self) -> f64 { if self.holds_world() { self.gate.now() } else { self.clock.now() } }
 
     // a connection signed in by the key, no pilot entered
     async fn sign_in(&self) -> Result<Client, CallError> {
+        // (a sandbox's run is over: coming again would begin another)
+        if let Some(w) = self.over() { return Err(own("lab_over", w)); }
         if self.o.key.is_empty() { return Err(own(err::BAD_KEY, "Нет ключа API: он делается в игре — Профиль → Ключи API")); }
-        let c = Client::connect_with(&self.o.url, Options { lang: self.o.lang.clone(), ..Options::default() }).await?;
+        let c = Client::connect_with(&self.o.url, Options { lang: self.o.lang.clone(), clock: Some(self.clock.fork()), ..Options::default() }).await?;
         if let Err(e) = c.login_key(&self.o.key, None).await { c.close(); return Err(e); }
         Ok(c)
+    }
+    /// the sandbox's run is over: its last words, once any of its connections heard them
+    pub fn over(&self) -> Option<String> { self.over.lock().unwrap().clone() }
+    /// a connection of the same run looked at: did it hear the last words
+    pub fn heard(&self, c: &Client) {
+        if let Some(w) = c.state().lab_over() { self.over.lock().unwrap().get_or_insert(w); }
+    }
+    /// the sandbox's task and how far the run is, in words; None — the game
+    pub fn lab_text(&self, c: &Client) -> Option<String> {
+        let l = c.state().lab()?;
+        let now = if self.holds_world() { self.gate.now().max(c.clock().now()) } else { c.clock().now() };
+        Some(format!("Песочница, задача «{}»: {} Счёт — {}. Прошло {} из {}.", l.name, l.goal, l.count, span(now), span(l.end)))
     }
     /// the account as the game tells it now (the connection opened, or anew when it is gone)
     pub async fn account(&self) -> Result<Client, CallError> {
         let mut slot = self.account.lock().await;
         if let Some(c) = slot.as_ref().filter(|c| !c.closed()) { return Ok(c.clone()); }
+        if let Some(c) = slot.as_ref() { self.heard(c); }
         let c = self.sign_in().await?;
         *slot = Some(c.clone());
         Ok(c)
@@ -201,7 +235,7 @@ impl Crew {
         // (another goal: not reached yet)
         { let mut l = live.lock().unwrap(); l.done = false; l.plan = String::new(); }
         let mut m = Miner::new(MinerOptions {
-            url: self.o.url.clone(), key: self.o.key.clone(), pilot: Some(id.to_string()), belt: belt.clone(), lang: self.o.lang.clone(), pace: self.o.pace, claims: self.claims.clone(),
+            url: self.o.url.clone(), key: self.o.key.clone(), pilot: Some(id.to_string()), belt: belt.clone(), lang: self.o.lang.clone(), pace: self.o.pace, clock: Some(self.clock.fork()), claims: self.claims.clone(),
             work: if goal == Goal::Fight { Work::Fight } else { Work::Mine }, grow: matches!(goal, Goal::Barge | Goal::Fight), ahead: goal == Goal::Barge, tokens: goal == Goal::Token, ..Default::default()
         }).go_on(live.clone());
         let (log, who) = (self.o.log.clone(), name.to_string());
@@ -242,7 +276,9 @@ impl Crew {
             match c.call("Ship", "dock", val!({ "station": st.id })).await {
                 // (a warp is not turned back: out of it first, then asked again)
                 Err(e) if e.is(err::IN_WARP) => {
-                    c.wait(|s| s.docked() || (s.in_space() && !s.warping()), secs(90.0 / self.o.pace.max(1e-3)).max(secs(3.0))).await;
+                    if self.holds_world() { self.gate.open(f64::INFINITY); }
+                    c.wait(|s| s.docked() || (s.in_space() && !s.warping()), self.clock.wait_for(90.0).max(secs(3.0))).await;
+                    if self.holds_world() { self.gate.shut(); }
                     if c.state().docked() { return Ok("корабль на станции".to_string()); }
                     c.call("Ship", "dock", val!({ "station": st.id })).await?;
                 }
@@ -258,6 +294,7 @@ impl Crew {
         let ids: Vec<String> = self.hands.lock().unwrap().keys().cloned().collect();
         for id in &ids { if let Some(h) = self.hands.lock().unwrap().get(id) { h.stop.stop(); } }
         for id in &ids { self.release(id).await; }
+        if let Some(c) = self.account.lock().await.as_ref() { self.heard(c); }
         for id in &ids { let _ = tokio::time::timeout(secs(8.0), self.send_home(id)).await; }
         self.hands.lock().unwrap().clear();
         if let Some(c) = self.account.lock().await.take() { c.close(); }
@@ -370,21 +407,35 @@ impl Crew {
 
     /// What was since the last report, pilot by pilot: what its bot did, the money now and how it changed, what is left
     /// to its goal, the news; what it wants the commander to look at comes first. `wait` — how long it may wait for such
-    /// news before it answers (none — at once).
+    /// news before it answers (none — at once); where the world waits for the commander — how far it lets it go.
     pub async fn report(&self, wait: Duration) -> Result<String, CallError> {
         let c = self.account().await?;
-        let till = Instant::now() + wait;
+        let till = self.now() + wait.as_secs_f64() * self.clock.pace();
+        let mut open = false;
         loop {
             self.tend(&c).await;
             let big = self.hands.lock().unwrap().values().any(|h| h.live.lock().unwrap().news.iter().any(|n| n.big && n.n > h.news));
-            if big || Instant::now() >= till { break; }
-            tokio::time::sleep(secs(0.25).min(till.saturating_duration_since(Instant::now()))).await;
+            let left = till - self.now();
+            if big || left <= 1e-6 || c.closed() || (open && self.gate.halted()) { break; }
+            if self.holds_world() {
+                if !open { self.gate.open(till); open = true; }
+                tokio::select! {
+                    _ = c.turn((till / TICK).ceil() as u64) => {}
+                    _ = tokio::time::sleep(secs(0.25)) => {}
+                }
+            } else {
+                tokio::time::sleep(secs(0.25).min(self.clock.wait_for(left))).await;
+            }
         }
+        if open { self.gate.shut(); }
         c.sync().await;
-        if c.closed() { return Err(own(code::DISCONNECTED, "Нет связи с игрой — спросите ещё раз")); }
+        if c.closed() {
+            self.heard(&c);
+            return Err(match self.over() { Some(w) => own("lab_over", w), None => own(code::DISCONNECTED, "Нет связи с игрой — спросите ещё раз") });
+        }
         let s = c.state();
-        let pace = self.o.pace;
-        let since = { let mut t = self.told_at.lock().unwrap(); let d = t.elapsed(); *t = Instant::now(); d.as_secs_f64() * pace };
+        let now = self.now();
+        let since = now - std::mem::replace(&mut *self.told_at.lock().unwrap(), now);
         let mut hands = self.hands.lock().unwrap();
         if hands.is_empty() { return Ok(format!("Ни у кого нет приказа — дайте его инструментом order.\n{}", rights_text(&s))); }
         let mut out = vec![format!("С прошлого отчёта прошло {}.", span(since))];
@@ -405,7 +456,7 @@ impl Crew {
             let mut skip = small;
             for n in &fresh {
                 if !n.big && skip > 0 { skip -= 1; continue; }
-                out.push(format!("  {} {} назад: {}", if n.big { "!" } else { "·" }, span(n.at.elapsed().as_secs_f64() * pace), n.text));
+                out.push(format!("  {} {} назад: {}", if n.big { "!" } else { "·" }, span((now - n.at).max(0.0)), n.text));
             }
             if small > 0 { out.push(format!("  · и ещё {} раньше", plural(small as i64, "событие", "события", "событий"))); }
             (h.told, h.news, h.money) = (l.summary.clone(), l.told, l.money.clone());

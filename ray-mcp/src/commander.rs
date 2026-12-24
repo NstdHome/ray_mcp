@@ -12,8 +12,9 @@ pub const INSTRUCTIONS: &str = "Два способа играть в «Луч»
 Права и пределы ключа ставит игрок, их держит сервер: отказ key_limit не обходите, а скажите о нём игроку. Учится один пилот аккаунта (больше — по жетонам): кто, решает train. \
 Второй способ — вести один корабль руками; пилота, у которого есть приказ, руками не ведите. ";
 
-/// the longest a report waits for news, s
+/// the longest a report waits for news, s; in a sandbox whose world waits for the commander — the longest it lets it go
 const WAIT_MAX: f64 = 120.0;
+const WAIT_LAB: f64 = 7200.0;
 
 fn obj(props: Value, required: &[&str]) -> Value {
     let mut o = json!({ "type": "object", "properties": props, "additionalProperties": false });
@@ -35,7 +36,7 @@ pub fn tools() -> Vec<(&'static str, &'static str, Value)> {
         ("learn", "Поставить пилоту навык в очередь обучения; чего не хватает до него, сервер добавит сам. Для целей barge и fight не нужен: бот ставит навыки сам.",
             obj(json!({ "pilot": { "type": "string", "description": "имя пилота" }, "skill": { "type": "string", "description": "навык: «Добыча» или его id" }, "level": { "type": "integer", "minimum": 1, "maximum": 5, "description": "до какого уровня" } }), &["pilot", "skill", "level"])),
         ("report", "Что было с прошлого отчёта, по каждому пилоту с приказом: задания и деньги, привезённая руда, налёты и потери, покупки, что осталось до цели, отказы. Строки с «!» требуют внимания. С wait ждёт до стольких секунд и отвечает раньше, если случилось важное.",
-            obj(json!({ "wait": { "type": "number", "minimum": 0, "maximum": WAIT_MAX, "description": "сколько ждать важного, с (по умолчанию 0 — ответить сразу)" } }), &[])),
+            obj(json!({ "wait": { "type": "number", "minimum": 0, "maximum": WAIT_LAB, "description": "сколько ждать важного, с (по умолчанию 0 — ответить сразу; не больше 120). В песочнице, где мир ждёт бота (turns=1), это секунды мира: он идёт только во время этого ожидания, до 7200 за раз" } }), &[])),
     ]
 }
 
@@ -58,7 +59,7 @@ pub async fn run(crew: &Crew, name: &str, args: &Value) -> Result<String, CallEr
             Some(l) => crew.learn(&word("pilot"), &word("skill"), l).await,
             None => bad("До какого уровня: level — число от 1 до 5"),
         },
-        "report" => crew.report(args.get("wait").and_then(Value::as_f64).map(|w| secs(w.clamp(0.0, WAIT_MAX))).unwrap_or(Duration::ZERO)).await,
+        "report" => crew.report(args.get("wait").and_then(Value::as_f64).map(|w| secs(w.clamp(0.0, if crew.holds_world() { WAIT_LAB } else { WAIT_MAX }))).unwrap_or(Duration::ZERO)).await,
         _ => bad(&format!("Нет такого инструмента: {name}")),
     }
 }

@@ -10,7 +10,7 @@
 //
 // It connects to the game at the first tool's call, and anew when the connection is gone. The bots live as long as the
 // server does: when its client closes it, they stop and their ships fly home.
-use ray_client::{Client, Options};
+use ray_client::{key_for, run_url, Client, Options};
 use ray_mcp::commander::{self, orders_of, orders_text};
 use ray_mcp::tools::{self, ShipTools};
 use ray_miner::crew::{Crew, CrewOptions};
@@ -83,7 +83,20 @@ impl ServerHandler for Ship {
         Ok(ListToolsResult::with_all_items(list.collect()))
     }
 
+    // A sandbox's run has an end: whatever is asked after it is answered by its last words (its count among them) — not by
+    // a lost connection, nor by a new run begun behind the model's back.
     async fn call_tool(&self, req: CallToolRequestParams, _: RequestContext<RoleServer>) -> Result<CallToolResponse, ErrorData> {
+        if self.crew.over().is_none() {
+            let r = self.tool(req).await;
+            if let Some(c) = self.tools.lock().await.as_ref().map(|t| t.client.clone()).filter(Client::closed) { self.crew.heard(&c); }
+            if self.crew.over().is_none() { return r; }
+        }
+        Ok(text(format!("{}.\nПрогон закончен, приказов больше нет. Новый прогон начнётся, когда MCP-сервер запустят заново.", self.crew.over().unwrap_or_default()), false))
+    }
+}
+
+impl Ship {
+    async fn tool(&self, req: CallToolRequestParams) -> Result<CallToolResponse, ErrorData> {
         let name = req.name.to_string();
         if !all_tools().iter().any(|t| t.0 == name) { return Err(ErrorData::invalid_params(format!("Нет такого инструмента: {name}"), None)); }
         let args = serde_json::Value::Object(req.arguments.unwrap_or_default());
@@ -94,7 +107,10 @@ impl ServerHandler for Ship {
                 if let Err(e) = std::fs::write(f, orders_text(&self.crew.orders())) { log(&format!("приказы не записаны в {f}: {e}")); }
             }
             return Ok(match r {
-                Ok(t) => text(t, false),
+                Ok(t) => match self.crew.account().await.ok().filter(|_| matches!(name.as_str(), "crew" | "report")).and_then(|c| self.crew.lab_text(&c)) {
+                    Some(l) => text(format!("{l}\n{t}"), false),
+                    None => text(t, false),
+                },
                 Err(e) => {
                     log(&format!("{name}: {e}"));
                     text(format!("Ошибка [{}]: {}", e.code, e.message), true)
@@ -106,8 +122,13 @@ impl ServerHandler for Ship {
             log(&format!("{name}: {e}"));
             return Ok(text(format!("Ошибка: {e}"), true));
         }
-        match slot.as_mut().unwrap().run(&name, &args).await {
-            Ok(t) => Ok(text(t, false)),
+        // (the commander's bots hold the world of a sandbox that waits for them: let go while the ship's tool works)
+        let hold = self.crew.holds_world();
+        if hold { self.crew.gate().open(f64::INFINITY); }
+        let r = slot.as_mut().unwrap().run(&name, &args).await;
+        if hold { self.crew.gate().shut(); }
+        match r {
+            Ok(t) => Ok(text(match self.crew.lab_text(&slot.as_ref().unwrap().client).filter(|_| name == "status") { Some(l) => format!("{l}\n{t}"), None => t }, false)),
             Err(e) => {
                 log(&format!("{name}: {e}"));
                 Ok(text(format!("Ошибка [{}]: {}", e.code, e.message), true))
@@ -118,10 +139,12 @@ impl ServerHandler for Ship {
 
 #[tokio::main]
 async fn main() {
-    let url = env("RAY_URL").unwrap_or_else(|| "ws://127.0.0.1:8771/ws".into());
+    // (a sandbox: the commander's bots and the ship flown by hand — one world)
+    let url = run_url(&env("RAY_URL").unwrap_or_else(|| "ws://127.0.0.1:8771/ws".into()));
+    let key = key_for(&url, env("RAY_KEY"));
     let pace = env("RAY_PACE").and_then(|p| p.parse().ok()).unwrap_or(1.0);
-    let crew = Arc::new(Crew::new(CrewOptions { url: url.clone(), key: env("RAY_KEY").unwrap_or_default(), lang: env("RAY_LANG"), pace, log: Arc::new(|who, m| log(&format!("[{who}] {m}"))) }));
-    let ship = Ship { url: url.clone(), key: env("RAY_KEY"), pilot: env("RAY_PILOT"), lang: env("RAY_LANG"), tools: Arc::default(), crew: crew.clone(), orders: env("RAY_ORDERS") };
+    let crew = Arc::new(Crew::new(CrewOptions { url: url.clone(), key: key.clone().unwrap_or_default(), lang: env("RAY_LANG"), pace, log: Arc::new(|who, m| log(&format!("[{who}] {m}"))) }));
+    let ship = Ship { url: url.clone(), key, pilot: env("RAY_PILOT"), lang: env("RAY_LANG"), tools: Arc::default(), crew: crew.clone(), orders: env("RAY_ORDERS") };
     tokio::spawn(crew.clone().watch());
     // the orders kept from the last time: given again
     if let Some(f) = ship.orders.clone() {

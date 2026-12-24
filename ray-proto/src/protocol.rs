@@ -255,6 +255,8 @@ impl View {
         !self.reset && self.gone.is_empty() && self.mv.is_empty() && self.remove.is_empty() && self.add.is_empty() && self.key.is_empty() && self.upd.is_empty() && self.sum.is_none()
             && self.fx.is_empty() && self.hp.is_empty()
     }
+    /// nothing but the flight's sum: all goes on as the pilot knows it
+    pub fn is_quiet(&self) -> bool { self.is_empty() || self.sum.is_some() && View { sum: None, ..self.clone() }.is_empty() }
 }
 
 // On the wire a view is the list of its parts that are there: a quiet tick is one byte.

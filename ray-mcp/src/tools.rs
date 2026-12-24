@@ -6,7 +6,7 @@ use ray_client::{secs, CallError, Client, State, Thing};
 use ray_proto::motion::Mode;
 use ray_proto::Val;
 use serde_json::{json, Value};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub const INSTRUCTIONS: &str = "Инструменты управляют кораблём пилота в космической игре «Луч». Начинай со status; id целей бери из look_around. \
 Добыча: undock → warp_to к поясу (kind=belt) → approach к астероиду ближе 12 км → lock → activate_drills → wait, пока трюм не наполнится → dock → unload. \
@@ -341,14 +341,16 @@ impl ShipTools {
 
     pub async fn wait(&mut self, seconds: f64) -> String {
         let c = self.client.clone();
-        let t0 = Instant::now();
-        let end = t0 + Duration::from_secs_f64(seconds.clamp(1.0, 120.0));
+        // (by the bot's clock: a sandbox that waits for it goes on only while it waits — seconds of its world)
+        let (clock, seconds) = (c.clock().clone(), seconds.clamp(1.0, if c.clock().takes_turns() { 3600.0 } else { 120.0 }));
+        let t0 = clock.now();
+        let end = t0 + seconds * clock.pace();
         let (docked0, seq0, full0, mut warped) = {
             let s = c.state();
             (s.docked(), s.notice_seq, s.cargo_fill() >= 0.999, s.warping())
         };
         let mut reason = "";
-        while Instant::now() < end && !c.closed() {
+        while clock.now() < end && !c.closed() {
             {
                 let s = c.state();
                 if s.docked() != docked0 { reason = if s.docked() { "корабль причалил" } else { "корабль в космосе" }; }
@@ -358,9 +360,9 @@ impl ShipTools {
                 if reason.is_empty() && !full0 && s.cargo_fill() >= 0.999 { reason = "трюм полон"; }
             }
             if !reason.is_empty() { break; }
-            tokio::time::sleep(Duration::from_millis(200).min(end.saturating_duration_since(Instant::now()))).await;
+            c.sleep(Duration::from_millis(200).min(clock.wait_for(end - clock.now()))).await;
         }
-        let took = t0.elapsed().as_secs_f64().round();
+        let took = (clock.now() - t0).round();
         format!("Прошло {} с{}.\n{}", int(took), if reason.is_empty() { String::new() } else { format!(" — {reason}") }, self.status())
     }
 }

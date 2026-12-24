@@ -7,9 +7,13 @@
 > any MCP client, such as Claude Code or Claude Desktop, command the account's pilots by rare large orders (a bot flies
 > each of them) or fly one ship by hand; `ray-miner` is an example mining bot, a program and a library; `ray-proto-wasm` is the protocol and the flight compiled to WebAssembly, the npm
 > package `ray-proto` for bots in JavaScript. [PROTOCOL.md](PROTOCOL.md) describes the protocol in enough detail to
-> write a client from scratch in any language. Set `RAY_URL` (default `ws://127.0.0.1:8771/ws`; on a site
+> write a client from scratch in any language. [SANDBOX.md](SANDBOX.md) is the sandbox: five tasks for bots and AI agents, each run in a world of its own, with no
+> account and no key. Set `RAY_URL` (default `ws://127.0.0.1:8771/ws`; on a site
 > `wss://<site>/ws`) and `RAY_KEY` (an API key from the game's *Профиль → Ключи API*); `RAY_LANG=en` (or `es`, `pt`)
 > puts the game's own messages and names in that language. Docs and logs are in Russian, code identifiers in English. MIT license.
+
+**Начните с песочницы** — [SANDBOX.md](SANDBOX.md): пять задач, свой мир на каждый прогон, без аккаунта и ключа. Первый
+бот полетит сразу после сборки.
 
 Всё, чтобы в «Луче» летал не только сам игрок: протокол игры и полёт кораблей на Rust, клиент для ботов, MCP-сервер,
 через который корабль пилота становится набором инструментов для ИИ, пример бота-шахтёра и npm-пакет для ботов на
@@ -50,6 +54,8 @@ cargo build --release
 Программы появятся в `target/release/`: `ray-mcp` и `ray-miner` (на Windows — `ray-mcp.exe` и `ray-miner.exe`).
 
 ## Ключ API и адрес игры
+
+Для [песочницы](SANDBOX.md) ключ не нужен — только адрес. Для самой игры:
 
 1. **Ключ.** В игре: **Профиль → Ключи API → Создать**. Имя ключа (например «шахтёр») игрок видит рядом с каждым
    приказом бота. Ключ показывается один раз — сохраните его. В аккаунте до 5 ключей; удалённый ключ сразу отключает
@@ -241,11 +247,14 @@ cargo run --release -p ray-miner -- --once
 
 | Ключ | Что |
 |---|---|
+| `--url wss://…` | адрес вместо `RAY_URL`; для [песочницы](SANDBOX.md) ключ не нужен |
+| `--all` | все пилоты аккаунта сразу, у каждого свой бот; камни они делят |
 | `--once` | один рейс и выход |
 | `--full 0.5` | с какой доли трюма лететь домой: 0,05…1 (по умолчанию 0,95) |
 | `--keep 0.7` | на какой доле дальности бура держаться от камня: 0,2…0,9 (по умолчанию 0,7) |
 | `--max-seconds 600` | закончить через столько секунд |
 | `--belt yarilo.b1` | пояс: ключ или название (или `RAY_BELT`); без него — ближайший с астероидами |
+| `--ore cinnabar` | без задания копать только эту руду |
 | `--no-missions` | без заданий агентов: любая руда, только домой |
 | `--hide 60` | после налёта: сколько секунд ждать на станции, прежде чем лететь снова (по умолчанию 60) |
 | `--rest 600` | камней нет ни в одном поясе, где можно копать: сколько секунд ждать на станции (по умолчанию 600) |
@@ -394,6 +403,8 @@ new Promise(ok => { lobby = ok; }).then(async l => {
 
 ## ray-client в своём проекте на Rust
 
+Целый бот примерно в сто строк — [`ray-client/examples/first_bot.rs`](ray-client/examples/first_bot.rs).
+
 ```toml
 [dependencies]
 ray-client = { git = "https://github.com/NstdHome/ray_mcp", rev = "<хеш коммита>" }
@@ -472,7 +483,8 @@ cargo test
 Cargo.toml              workspace: пять крейтов ниже
 ray-proto/src/          protocol.rs (пакеты, версия, коды ошибок), val.rs (значения), motion.rs и detmath.rs (полёт),
                         mirror.rs (зеркало космоса), ballpark.rs (кадры между тиками)
-ray-client/src/         lib.rs (клиент), mock.rs (подставной сервер для тестов)
+ray-client/src/         lib.rs (клиент), clock.rs (время мира: игра, симуляция, песочница), mock.rs (подставной сервер для тестов)
+ray-client/examples/    first_bot.rs (свой бот с нуля, для начала)
 ray-client/tests/       тесты клиента
 ray-mcp/src/            main.rs (MCP-сервер на rmcp), tools.rs (инструменты), format.rs (числа по-русски)
 ray-mcp/tests/          тесты MCP-сервера по stdio
@@ -480,6 +492,7 @@ ray-miner/src/          lib.rs (шахтёр), main.rs (программа)
 ray-miner/tests/        тесты шахтёра
 ray-proto-wasm/         src/lib.rs (функции для JavaScript), package.json (npm-пакет ray-proto)
 PROTOCOL.md             описание протокола
+SANDBOX.md              песочница: пять задач для ботов и ИИ
 ```
 
 ## Лицензия
