@@ -31,9 +31,8 @@
 
 ## 1. Соединение
 
-- WebSocket (RFC 6455) по пути `/ws`: `wss://<сайт игры>/ws` — сайт, на котором вы играете; сервер, запущенный у
-  себя, по умолчанию слушает `ws://127.0.0.1:8771/ws`. Другие пути — 404. Песочница для ботов — отдельный сервер по
-  пути `/ws/lab/<задача>` (раздел 16).
+- WebSocket (RFC 6455) по пути `/ws`: `wss://<сайт игры>/ws` — сайт, на котором вы играете. Другие пути — 404.
+  Песочница для ботов — отдельный сервер по пути `/ws/lab/<задача>` (раздел 16).
 - Параметры в адресе:
   - `v=5` — версия протокола клиента, **обязательна** (раздел 3);
   - `lang=ru`, `en`, `es` или `pt` — язык этого соединения: ошибки, сообщения и названия в HELLO (раздел 15);
@@ -185,7 +184,7 @@ A5 01                           id = 165
 `schema` в HELLO — список классов; **номер в списке — это `class`** в ADD:
 
 ```json
-[{"name":"Lobby","rpc":["loginGoogle","loginKey","loginToken","register","setLang"],"events":["kicked"]},
+[{"name":"Lobby","rpc":["loginGoogle","loginKey","loginToken","look","register","setLang"],"events":["kicked"]},
  {"name":"Pilot","rpc":["cheat","chooseRace","insure","missionDecline","missionDone","missionDrop","missionTake",
    "queueAdd","queueClear","queueMove","queueRemove","readBook","rename","setAttrs","setFace","shopBuy","trainPay"],
    "events":["acted","changed","notice"]},
@@ -276,7 +275,7 @@ A5 01                           id = 165
 открыты ли ворота заставы, прочность склада, сколько осталось охраны (с), шахтёров в поясе, идёт ли, выполнено,
 провалено. Пираты в обзоре — корабли с корпусом `npc`; строения (склад, бункер, ворота) — корпуса с `npc` и
 `building`, их прочность — сумма `shield`, `armor` и `structure` типа. Выполнено (`site.done`) — сдать агенту, `missionDone`. Числа боя —
-в настройке `combat` (`content.setting`): уровни, их волны и размеры, `gateRange`, пилот уровня (`levels[].pilot`:
+в настройке `combat` (`content.setting`): уровни и их размеры, `gateRange`, пилот уровня (`levels[].pilot`:
 флот корабля, навыки, техника — на нём посчитан уровень).
 
 ## 5. Вход: от соединения до корабля
@@ -340,6 +339,7 @@ A5 01                           id = 165
 |---|---|---|---|
 | `loginKey` | `{key, pilot?}` | `{account, pilot: {id, name} \| null}` | `logged_in`, `bad_key`, с `pilot` — `no_pilot`, `pilot_locked` |
 | `loginToken` | `{token, pilot?}` | то же | `logged_in`, `bad_token` |
+| `look` | `{id}` — модель корабля или станции | где её файл и чем он открывается: для страницы игры, ботам не нужно | `no_object` |
 | `loginGoogle` | `{credential, create?, pilot?}` | `{token, account, pilot}` | `google_off`, `google_failed`, `google_unknown`, `register_limit` |
 | `register` | `{race?, own?, face?}` | `{token, account, pilot: {id, name, race}}` | `logged_in`, `bad_race`, `race_locked`, `bad_face`, `bad_attrs`, `register_limit` |
 | `setLang` | `{lang}` | `{lang}` — какой язык получило соединение | — |
@@ -965,7 +965,7 @@ h = 0x811C9DC5
 
 ## 14. Пример сессии
 
-Настоящий обмен бота с сервером, запущенным у себя без базы. Ключ заменён на `ray_…`, длинное сокращено «…».
+Настоящий обмен бота с проверочным сервером без базы. Ключ заменён на `ray_…`, длинное сокращено «…».
 Пакеты показаны так, как их отдаёт `decode` npm-пакета: `[вид, поля…]`, у RESULT `ok` — 0 или 1; у обзора и приказа
 показаны только присланные части и поля. Бот на станции: вход, попытка захвата на станции, выход в космос, орбита,
 отказ на английском, PING.
