@@ -202,8 +202,8 @@ pub type Hp = [f32; 3];
 /// a ship whole
 pub const HP_FULL: Hp = [1.0, 1.0, 1.0];
 
-/// What comes into view: a ship, an asteroid, a wreck. A ship's look — the seed its model is built by (the hash of the
-/// ship's own id: the same ship looks the same every time it is out in space); fx — its modules at work; hp — its
+/// What comes into view: a ship, an asteroid, a wreck. A ship's look — 0: as it left the works; else the number
+/// of the build a shipyard gave it (the build itself is told by Lobby.look {ship}); fx — its modules at work; hp — its
 /// strength. A wreck — what is left of a lost ship: its pilot's name and its hull (what it was), where, how big.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Entity {

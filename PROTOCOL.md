@@ -185,8 +185,8 @@ A5 01                           id = 165
 
 ```json
 [{"name":"Lobby","rpc":["loginGoogle","loginKey","loginToken","look","register","setLang"],"events":["kicked"]},
- {"name":"Pilot","rpc":["cheat","chooseRace","insure","missionDecline","missionDone","missionDrop","missionTake",
-   "queueAdd","queueClear","queueMove","queueRemove","readBook","rename","setAttrs","setFace","shopBuy","trainPay"],
+ {"name":"Pilot","rpc":["cheat","chooseRace","dropDesign","insure","keepDesign","missionDecline","missionDone","missionDrop","missionTake",
+   "queueAdd","queueClear","queueMove","queueRemove","readBook","rename","restyle","setAttrs","setFace","shopBuy","trainPay"],
    "events":["acted","changed","notice"]},
  {"name":"Ship","rpc":["alignTo","approach","dock","fit","gate","group","keepAtRange","lock","loot","moveTo","orbit",
    "resync","setSpeed","stop","unfit","unlock","warpTo","wreck"],"events":["changed"]},
@@ -339,7 +339,7 @@ A5 01                           id = 165
 |---|---|---|---|
 | `loginKey` | `{key, pilot?}` | `{account, pilot: {id, name} \| null}` | `logged_in`, `bad_key`, с `pilot` — `no_pilot`, `pilot_locked` |
 | `loginToken` | `{token, pilot?}` | то же | `logged_in`, `bad_token` |
-| `look` | `{id}` — модель корабля или станции | где её файл и чем он открывается: для страницы игры, ботам не нужно | `no_object` |
+| `look` | `{id}` — модель корабля или станции | где её файл и чем он открывается: для страницы игры, ботам не нужно; `{ship}` — номер вида корабля в космосе (`look`, раздел 8): `{look}` — запись сборки с верфи | `no_object` |
 | `loginGoogle` | `{credential, create?, pilot?}` | `{token, account, pilot}` | `google_off`, `google_failed`, `google_unknown`, `register_limit` |
 | `register` | `{race?, own?, face?}` | `{token, account, pilot: {id, name, race}}` | `logged_in`, `bad_race`, `race_locked`, `bad_face`, `bad_attrs`, `register_limit` |
 | `setLang` | `{lang}` | `{lang}` — какой язык получило соединение | — |
@@ -380,7 +380,7 @@ A5 01                           id = 165
 любому ключу; отдельно — то, что стоит денег, и то, где опасно:
 
 ```js
-rights: { buy,        // покупать в магазинах кланов и страховать корабль
+rights: { buy,        // покупать в магазинах кланов, страховать корабль и платить верфи за новый вид
           token,      // вносить деньги кланов на жетон обучения (trainPay)
           day,        // сколько денег кланов ключ может потратить за день по UTC, все его пилоты вместе; null — без предела
           safe,       // не ниже какой безопасности летать и брать задания, 0…1; null — везде
@@ -436,6 +436,7 @@ rights: { buy,        // покупать в магазинах кланов и 
   cheats,                         // разрешены ли читы на этом сервере
   attrs, own, free, respecAt, skills, part, queue, trainAt, recent, books, now,   // атрибуты и навыки
   trains, trainTill,              // учится ли сейчас (место обучения аккаунта) и до какого времени (null — без срока)
+  designs: [{ name, look }],      // сборки с верфи, которые пилот сохранил
   clans, mission,                 // кланы и задание агента (mission.site — бой на месте задания, раздел 4)
   places }                        // метки мест заданий, известные пилоту: [{id, kind, level, sys, pos, mine, security}]
 ```
@@ -459,6 +460,9 @@ rights: { buy,        // покупать в магазинах кланов и 
 | `shopBuy` | `{clan, type, qty?}` | `{jetons}` |
 | `trainPay` | `{clan, amount?}` — на станции клана: его деньги в общее накопление аккаунта на жетон обучения (без `amount` — сколько есть и нужно); набралась цена — жетон работает сразу | `{jetons, paid, saved, opened}` |
 | `insure` | `{ship?}` — на станции: корабль, в котором сидит (или стоящий здесь), у клана, что продаёт корпус | страховка |
+| `restyle` | `{ship?, look?}` — на станции: новый вид корабля, в котором сидит (или стоящего здесь), по записи сборки; без `look` — заводской, бесплатно. Меняется только вид | `{look, fee, clan}`; отказы `yard`, `no_jetons`, `no_ship` |
+| `keepDesign` | `{name, look}` — сохранить сборку под именем (то же имя — вместо прежней) | `{designs}`; отказы `bad_name`, `yard` |
+| `dropDesign` | `{name}` | `{designs}`; отказ `yard` |
 
 События:
 
@@ -488,6 +492,7 @@ rights: { buy,        // покупать в магазинах кланов и 
 { id,              // id записи корабля, "s…"
   hull,            // "hull.klest"
   name,            // «Клёст»
+  look,            // запись сборки с верфи; null — заводской вид
   entity,          // id корабля в космосе (число, как в TICK); null на станции
   cargo,           // id объекта трюма (Inventory)
   modules,         // [id объектов Module] в порядке оснастки
@@ -597,7 +602,7 @@ rights: { buy,        // покупать в магазинах кланов и 
   key,             // "yarilo.st1"
   name,
   hangar,          // id объекта ангара (Inventory)
-  ships: [{ id, hull, name, fit /* типы модулей */, cargo /* м³ в трюме */ }] }   // другие корабли пилота здесь
+  ships: [{ id, hull, name, look, fit /* типы модулей */, cargo /* м³ в трюме */ }] }   // другие корабли пилота здесь
 ```
 
 | Метод | Аргументы | Результат | Ошибки |
@@ -663,7 +668,7 @@ ShipHp  = id: u32, hp: Hp
 ```
 
 - Координаты — метры, скорости — м/с; `vmax` — предельная скорость, `tau` — постоянная времени разгона, с.
-- `look` корабля — число, по которому строится его вид (у одного корабля всегда одно); `seed` астероида — то же для
+- `look` корабля — номер его вида: 0 — заводской, иначе сборка с верфи (саму запись отдаёт `Lobby.look {ship}`); `seed` астероида — то же для
   камня. Боту не нужны.
 - `qty` — сколько штук руды в астероиде; `belt` — id пояса (небесного тела), к которому он относится.
 - `Fx` — модуль за работой: тип, цель (астероид у бура; нет — модуль работает на сам корабль), начало цикла
@@ -928,6 +933,7 @@ h = 0x811C9DC5
 | `no_cheats`, `no_book` | читы выключены; навык не открыт книгой |
 | `no_skill`, `bad_skill`, `bad_attrs`, `respec_wait` | навыки и атрибуты |
 | `no_clan`, `not_here`, `mission`, `no_mission`, `not_done`, `not_sold`, `no_jetons` | кланы, задания, магазины |
+| `yard` | верфь: запись не подходит этому кораблю, вид уже такой, мест для сборок больше нет, такой сборки нет |
 
 `ray-client` добавляет свои: `disconnected` (связь потеряна, ответа уже не будет), `timeout` (нет ответа или условия),
 `offline` (не удалось подключиться), `version` (сервер говорит на другой версии протокола); `no_object`, `no_method`,
