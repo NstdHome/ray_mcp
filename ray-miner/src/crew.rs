@@ -11,7 +11,7 @@
 // One connection watches the account (no pilot entered): the pilots, who learns, the key's rights; the training's places
 // nobody learns on go to the ordered pilots that wait. The bots live as long as the crew: leave() stops them and sends
 // their ships home.
-use crate::{Claims, Live, Miner, MinerOptions, Stopper, Summary, Work};
+use crate::{Claims, Live, Miner, MinerOptions, Stopper, Summary, WayOut, Work};
 use ray_client::protocol::err;
 use ray_client::{code, run_url, secs, val, CallError, Client, Clock, Gate, Options, State};
 use ray_proto::motion::TICK;
@@ -265,26 +265,26 @@ impl Crew {
         }
         Ok(format!("{}.", out.join("; ")))
     }
-    // the ship in space ordered to its home station (it flies there and docks by itself)
+    // the ship in space ordered to its home station (it flies there and docks by itself); in another system — to the nearest
+    // station of that one, where it is as safe
     async fn send_home(&self, id: &str) -> Result<String, CallError> {
         let c = self.sign_in().await?;
         let r = async {
             c.enter(Some(id)).await?;
             if c.state().docked() { return Ok("корабль на станции".to_string()); }
-            let home = c.state().home_station();
-            let Some(st) = home else { return Err(own(err::NO_TARGET, "не нашёл домашнюю станцию")) };
-            match c.call("Ship", "dock", val!({ "station": st.id })).await {
+            let out = { let s = c.state(); WayOut::of(&s, &s.home_key().unwrap_or_default())? };
+            match out.go(&c).await {
                 // (a warp is not turned back: out of it first, then asked again)
                 Err(e) if e.is(err::IN_WARP) => {
                     if self.holds_world() { self.gate.open(f64::INFINITY); }
                     c.wait(|s| s.docked() || (s.in_space() && !s.warping()), self.clock.wait_for(90.0).max(secs(3.0))).await;
                     if self.holds_world() { self.gate.shut(); }
                     if c.state().docked() { return Ok("корабль на станции".to_string()); }
-                    c.call("Ship", "dock", val!({ "station": st.id })).await?;
+                    out.go(&c).await?;
                 }
-                r => { r?; }
+                r => r?,
             }
-            Ok(format!("корабль летит на «{}»", st.name))
+            Ok(format!("корабль летит {}", out.text))
         }.await;
         c.close();
         r

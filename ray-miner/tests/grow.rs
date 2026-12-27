@@ -324,9 +324,9 @@ async fn the_missions_for_barges_are_a_barges_and_a_barge_waits_for_the_rating_t
     let barge = Pilot { rating: 5.0, hull: "hull.b", skills: json!({ "mining": 3, "barge": 1 }), fit: vec!["mod.drill"; 3], ..Default::default() };
     put(&m, &c, &barge, 2).await;
     assert_eq!(levels(&c, "earth"), [1, 2, 3]);
-    let mut a = { let s = c.state(); ray_miner::Miner::for_ship(&s, &s.clan("earth").unwrap()) };
-    miner.ask_order(&c.state(), "earth", &mut a);
-    assert_eq!(a.iter().map(|a| a.level).collect::<Vec<_>>(), [3, 2, 1]);
+    let mut a: Vec<_> = { let s = c.state(); let k = s.clan("earth").unwrap(); ray_miner::Miner::for_ship(&s, &k).into_iter().map(|a| (k.clone(), a)).collect() };
+    miner.ask_order(&c.state(), None, &mut a);
+    assert_eq!(a.iter().map(|a| a.1.level).collect::<Vec<_>>(), [3, 2, 1]);
     assert!(c.state().belt_open("sys.b1") && !c.state().belt_open("sys.b2"), "the miners' field lets no barge dig");
     assert_eq!(miner.work_at(&c.state()), None, "here is its work");
     // the clan here has none for its rating, another has: there; none has — here, whatever there is

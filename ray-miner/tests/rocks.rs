@@ -144,13 +144,14 @@ async fn a_missions_ore_out_everywhere_it_digs_another_meanwhile_and_goes_back_w
         let aim = a.aim(&s, Some(&g)).unwrap();
         assert_eq!((aim.ore.as_str(), aim.need, aim.station.as_str()), ("ore.x", i64::MAX, "sys.st1"));
         // the agents: the one whose ore is out is asked last; not known what it asks — the highest first
-        let mut agents = Miner::for_ship(&s, &s.clan("earth").unwrap());
-        let levels = |x: &[ray_client::Agent]| x.iter().map(|a| a.level).collect::<Vec<_>>();
-        a.ask_order(&s, "earth", &mut agents);
+        let earth = s.clan("earth").unwrap();
+        let mut agents: Vec<_> = Miner::for_ship(&s, &earth).into_iter().map(|a| (earth.clone(), a)).collect();
+        let levels = |x: &[(ray_client::Clan, ray_client::Agent)]| x.iter().map(|a| a.1.level).collect::<Vec<_>>();
+        a.ask_order(&s, None, &mut agents);
         assert_eq!(levels(&agents), [2, 1]);
         a.asked("earth", 2, "ore.z", 100);
         a.asked("earth", 1, "ore.x", 100);
-        a.ask_order(&s, "earth", &mut agents);
+        a.ask_order(&s, None, &mut agents);
         assert_eq!(levels(&agents), [1, 2]);
     }
     // a rock of Зет grown back in sight: the mission's again

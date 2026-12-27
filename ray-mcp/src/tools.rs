@@ -23,12 +23,15 @@ fn kind_word(k: &str) -> &str {
         "ship" => "корабль",
         "station" => "станция",
         "belt" => "пояс",
+        "gate" => "ворота",
         "planet" => "планета",
         "star" => "звезда",
         "wreck" => "обломки",
         _ => k,
     }
 }
+// a system's security in words: «0,6»
+fn sec_text(s: &State, system: &str) -> String { s.security_of(system).map(|x| format!("{x:.1}").replace('.', ",")).unwrap_or_else(|| "неизвестна".into()) }
 // a ship's strength in words, when it is not whole: «, щит 40 %, броня 100 %, корпус 100 %»
 fn hp_text(hp: ray_proto::protocol::Hp) -> String {
     if hp.iter().all(|x| *x >= 1.0) { return String::new(); }
@@ -47,12 +50,14 @@ pub fn tools() -> Vec<(&'static str, &'static str, Value)> {
     let target = json!({ "type": ["string", "integer"], "description": "id цели: из look_around или status (астероид или корабль — число, станция «yarilo.st1», пояс «yarilo.b1»…)" });
     vec![
         ("status", "Состояние пилота и корабля: где он (на станции или в космосе, что рядом), полёт и скорость, захваченные цели, модули, трюм, домашняя станция и новые сообщения игры. Начинай с него.", obj(json!({}), &[])),
-        ("look_around", "Ближайшие объекты с расстояниями до поверхности: астероиды (руда и запас), корабли, станции, пояса астероидов, планеты. Их id годятся для остальных инструментов.",
-            obj(json!({ "kind": { "type": "string", "enum": ["all", "asteroid", "ship", "station", "belt", "planet", "star"], "description": "что показать (по умолчанию all)" },
+        ("look_around", "Ближайшие объекты этой системы с расстояниями до поверхности: астероиды (руда и запас), корабли, станции, пояса астероидов, ворота в другие системы, планеты. Их id годятся для остальных инструментов.",
+            obj(json!({ "kind": { "type": "string", "enum": ["all", "asteroid", "ship", "station", "belt", "gate", "planet", "star"], "description": "что показать (по умолчанию all)" },
                 "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "сколько объектов (по умолчанию 10)" } }), &[])),
         ("undock", "Отстыковаться от станции и выйти в космос.", obj(json!({}), &[])),
         ("dock", "Причалить к станции: в дальности — сразу, рядом — подлёт, далеко — варп и причаливание по прилёте (потом wait). Без station — к домашней станции.",
             obj(json!({ "station": { "type": ["string", "integer"], "description": "id станции, например yarilo.st1 (по умолчанию — домашняя)" } }), &[])),
+        ("jump", "Прыжок через ворота в другую систему: корабль сам долетит до ворот и прыгнет (потом wait). to — ворота («lada.g2») или система («veles»): до далёкой системы — первые ворота пути, дальше снова jump. Чем ниже безопасность системы, тем чаще там пираты; ниже 0,5 стража не помогает.",
+            obj(json!({ "to": { "type": "string", "description": "id ворот из look_around (kind=gate) или id системы: они в status" } }), &["to"])),
         ("warp_to", "Варп к объекту: пояс астероидов, станция, планета, далёкий астероид. Ближе 150 км варп не работает — тогда approach. Варп начинается, когда корабль разгонится и повернёт (несколько секунд); дальше — wait.",
             obj(json!({ "target": target, "distance": { "type": "number", "minimum": 0, "maximum": 100000, "description": "выйти из варпа на столько метров раньше (по умолчанию 0)" } }), &["target"])),
         ("approach", "Лететь к объекту и остановиться у него (в 50 м от поверхности). Чтобы бур достал астероид, нужно быть ближе 12 км.", obj(json!({ "target": target }), &["target"])),
@@ -109,7 +114,10 @@ impl ShipTools {
             "dock" => {
                 let st = {
                     let s = c.state();
-                    let which = key_of(args.get("station")).or_else(|| s.home_station().map(|h| h.key)).unwrap_or_default();
+                    let which = key_of(args.get("station")).or_else(|| s.home_key().filter(|h| s.is_here(h)).or_else(|| s.home_station().map(|h| h.key))).unwrap_or_default();
+                    if !s.is_here(&which) && s.place_name(&which) != which {
+                        return Err(own("no_target", format!("Станция «{}» в другой системе — «{}»: сначала jump", s.place_name(&which), s.place_name(ray_client::system_of(&which)))));
+                    }
                     let st = s.celestial(&which).filter(|x| x.kind == "station").ok_or_else(|| own("no_target", format!("Нет станции «{which}»: станции — в look_around kind=station")))?;
                     if s.docked() { return Ok(format!("Уже на станции «{}».", s.station().unwrap().str("name"))); }
                     st
@@ -119,6 +127,30 @@ impl ShipTools {
                 if c.wait(State::docked, secs(3.0)).await { return Ok(format!("Причалили: «{}».", st.name)); }
                 let how = if d > self.warp_min() { "разгон, варп и причаливание по прилёте" } else { "подлёт и причаливание" };
                 Ok(format!("Курс на «{}» ({}): {how}. Ждите (wait).", st.name, dist_text(d)))
+            }
+            "jump" => {
+                let to = key_of(args.get("to")).unwrap_or_default();
+                let (g, next, left) = {
+                    let s = c.state();
+                    let gate = |key: &str| s.celestial(key).filter(|x| x.kind == "gate");
+                    let lead = |key: &str| s.content("gate").iter().find(|x| x.get("id").and_then(Val::as_str) == Some(key)).and_then(|x| x.get("to")).and_then(Val::as_str).map(|t| ray_client::system_of(t).to_string()).unwrap_or_default();
+                    match gate(&to) {
+                        Some(g) => { let n = lead(&g.key); (g, n, 1) }
+                        None => {
+                            if s.security_of(&to).is_none() { return Err(own("no_target", format!("Нет ни ворот, ни системы «{to}»: ворота — в look_around kind=gate, системы — в status"))); }
+                            let way = s.route(&to).ok_or_else(|| own("no_target", format!("В систему «{}» дороги нет: или нет ворот, или ключу туда нельзя", s.place_name(&to))))?;
+                            let Some(g) = way.first().and_then(|k| gate(k)) else { return Ok(format!("Корабль уже в системе «{}».", s.place_name(&to))); };
+                            let n = lead(&g.key);
+                            (g, n, way.len())
+                        }
+                    }
+                };
+                let d = self.distance(&g.key);
+                c.call("Ship", "jump", ray_client::val!({ "gate": g.id })).await?;
+                let there = next.clone();
+                let (name, sec) = { let s = c.state(); (s.place_name(&next), sec_text(&s, &next)) };
+                if c.wait(move |s| s.system_id() == there && s.in_space(), secs(3.0)).await { return Ok(format!("Прыгнули: система «{name}», безопасность {sec}.\n{}", self.brief())); }
+                Ok(format!("Летим к воротам «{}» ({}), за ними система «{name}», безопасность {sec}; прыжков осталось: {left}. Ждите (wait).", g.name, dist_text(d)))
             }
             "warp_to" => {
                 let t = self.thing(args.get("target"))?;
@@ -316,8 +348,12 @@ impl ShipTools {
             let p = s.pilot().unwrap();
             let race = p.str("race");
             let race = if race.is_empty() { "не выбрана".to_string() } else { s.content("race").iter().find(|r| r.get("id").and_then(Val::as_str) == Some(race)).and_then(|r| r.get("name")).and_then(Val::as_str).unwrap_or(race).to_string() };
-            let home = s.home_station().map(|h| format!("«{}» ({})", h.name, h.key)).unwrap_or_else(|| "неизвестен".into());
+            let home = s.home_key().or_else(|| s.home_station().map(|h| h.key)).map(|h| format!("«{}» ({h})", s.celestial(&h).map(|x| x.name).unwrap_or_else(|| s.place_name(&h)))).unwrap_or_else(|| "неизвестен".into());
             lines.push(format!("Пилот: {}, раса: {race}; дом — {home}", p.str("name")));
+            let sys = s.system_id().to_string();
+            let others: Vec<String> = s.content("system").iter().filter_map(|x| x.get("id").and_then(Val::as_str)).filter(|k| *k != sys)
+                .map(|k| format!("«{}» ({k}, {}{})", s.place_name(k), sec_text(&s, k), s.route(k).map(|w| format!(", прыжков {}", w.len())).unwrap_or_else(|| ", ключу нельзя".into()))).collect();
+            lines.push(format!("Система: «{}» ({sys}), безопасность {}{}", s.place_name(&sys), sec_text(&s, &sys), if others.is_empty() { String::new() } else { format!("; другие: {}", others.join(", ")) }));
             lines.extend(brief.lines().filter(|l| !l.starts_with("Трюм")).map(str::to_string));
             let ship = s.ship().unwrap();
             let stat = |k: &str| ship.get("stats").and_then(|x| x.get(k)).and_then(Val::as_f64).unwrap_or(0.0);

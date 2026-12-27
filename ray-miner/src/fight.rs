@@ -6,9 +6,9 @@
 // repairs) and comes back; the server says when the mission is done — it hands it in there and takes the next one (the
 // kinds asked in turn). Its weapons fire at what it locked, the repairs run while it is hurt.
 use crate::grow::{self, Step};
-use crate::{Miner, Stop, Work, STOPPED};
+use crate::{Miner, Stop, WayOut, Work, STOPPED};
 use ray_client::protocol::err;
-use ray_client::{val, CallError, Client, Look, Mission, State, Thing};
+use ray_client::{system_of, val, CallError, Client, Look, Mission, State, Thing};
 use ray_proto::Val;
 use std::time::Duration;
 
@@ -81,13 +81,17 @@ impl Miner {
         let held = s.mission().map(|m| m.is_combat());
         (held == Some(true) || (held.is_none() && self.work() == Work::Fight)) && grow::ready(s) >= 1
     }
-    /// the clan whose money its growth wants: that clan's station and why (None — none wanted)
+    /// the clan whose money its growth wants (None — none wanted, or no growth)
+    pub(crate) fn earns_for(&self, s: &State) -> Option<String> {
+        match self.grow_next(s) { grow::Next::Earn(clan) if self.o.grow => Some(clan), _ => None }
+    }
+    /// the clan whose money its growth wants: where its agents have work for the bot, and why (None — none wanted)
     pub(crate) fn earn_at(&self, s: &State) -> Option<(String, String)> {
-        let grow::Next::Earn(clan) = self.grow_next(s) else { return None };
+        let clan = self.earns_for(s)?;
         let k = s.clan(&clan)?;
         // (the barge is here: what it lacks is the rating)
         let rated = grow::unrated(s).filter(|_| s.parked().iter().map(|p| &p.hull).chain(self.berths.keys()).any(|h| grow::is_barge(s, h)));
-        Some((k.station.clone(), match rated {
+        Some((self.earns_at(s, &k), match rated {
             Some((_, need)) => format!("Баржа ждёт рейтинга {} у клана «{}» — беру задания у его агентов", crate::rating_text(need), k.name),
             None => format!("Для прокачки нужны деньги клана «{}» — беру задания у его агентов", k.name),
         }))
@@ -214,9 +218,9 @@ impl Miner {
         Ok(ok)
     }
 
-    // the station a mission is handed in at (its clan's), else home
+    // the station a mission is handed in at (its agent's), else home
     fn station_of(s: &State, m: Option<&Mission>, home: &str) -> String {
-        m.and_then(|m| s.clan(&m.clan)).map(|k| k.station).unwrap_or_else(|| home.to_string())
+        m.and_then(|m| s.seat_of(&m.clan, m.level)).unwrap_or_else(|| home.to_string())
     }
 
     pub(crate) async fn fight_loop(&mut self, c: &Client, home: &str) -> Result<(), Stop> {
@@ -238,8 +242,8 @@ impl Miner {
                     // the clan whose money its growth wants: its agents' missions
                     let earn = { let s = c.state(); if self.o.grow { self.earn_at(&s) } else { None } };
                     if let Some((st, why)) = earn.filter(|(st, _)| c.state().station_key() != Some(st.as_str())) { self.go_home(c, &st, why).await?; continue; }
-                    let clan_here = { let s = c.state(); s.station_key().and_then(|k| s.clan_at(k)).is_some() };
-                    if !clan_here { self.go_home(c, home, "Здесь нет агентов".into()).await?; continue; }
+                    let work_here = { let s = c.state(); s.station_key().is_some_and(|st| s.agents_at(st).iter().any(|k| !self.work_of(&s, k).is_empty())) };
+                    if !work_here && c.state().station_key() != Some(home) { self.go_home(c, home, "Здесь нет агентов".into()).await?; continue; }
                     self.take_mission(c).await?;
                     if c.state().mission().is_none() {
                         self.say("Агенты не дали боевого задания — жду минуту");
@@ -287,6 +291,9 @@ impl Miner {
 
     // at the mission's place (its mark) or the guard's belt; else a warp there — false
     async fn at_work(&mut self, c: &Client, m: &Mission) -> Result<bool, Stop> {
+        // (in another system: there first)
+        let far = !m.belt.is_empty() && !c.state().is_here(&m.belt);
+        if far { self.travel(c, system_of(&m.belt)).await?; return Ok(false); }
         if m.has_place() && c.state().my_place().is_none() {
             self.say("Метки места задания ещё нет — жду");
             self.wait_fight(c, |s| s.my_place().is_some(), self.game(10.0)).await?;
@@ -444,8 +451,8 @@ impl Miner {
     pub(crate) async fn retreat(&mut self, c: &Client, home: &str, why: &str) -> Result<(), Stop> {
         self.summary.retreats += 1;
         let to = { let s = c.state(); Miner::station_of(&s, s.mission().as_ref(), home) };
-        let Some(st) = c.state().celestial(&to) else { return Err(CallError::own(err::NO_TARGET, "", format!("Не нашёл станцию {to}")).into()) };
-        self.say(format!("{why} — ухожу чиниться на «{}»", st.name));
+        let out = WayOut::of(&c.state(), &to)?;
+        self.say(format!("{why} — ухожу чиниться {}", out.text));
         let from = c.state().notice_seq;
         while !c.state().docked() {
             if self.stopped() { return Err(Stop::Done(STOPPED)); }
@@ -459,14 +466,16 @@ impl Miner {
                 continue;
             }
             if !c.state().in_space() { self.wait_up_to(c, |s| s.docked() || s.in_space(), self.game(10.0)).await?; continue; }
+            let sys = c.state().system_id().to_string();
             if !c.state().warping() {
-                if let Err(e) = c.call("Ship", "dock", val!({ "station": st.id })).await {
+                let out = WayOut::of(&c.state(), &to)?;
+                if let Err(e) = out.go(c).await {
                     if e.is(ray_client::code::DISCONNECTED) { return Err(e.into()); }
                     self.say(format!("Не ухожу: {}", e.message));
                 }
             }
-            if !self.wait_up_to(c, |s| s.docked() || s.warping() || s.held_by().is_some(), self.game(60.0)).await? { continue; }
-            if c.state().warping() { self.wait_as(c, State::docked, self.game(600.0)).await?; }
+            if !self.wait_up_to(c, |s| s.docked() || s.warping() || s.held_by().is_some() || s.system_id() != sys, self.game(60.0)).await? { continue; }
+            if c.state().warping() { self.wait_as(c, |s| s.docked() || s.system_id() != sys || (s.in_space() && !s.warping()), self.game(600.0)).await?; }
         }
         let lost = c.state().notices.iter().any(|n| n.seq > from && n.key.starts_with("notice.lost"));
         self.hear(c);

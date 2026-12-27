@@ -5,14 +5,20 @@
 // connection; a connection lost — connects anew with a growing pause (1 → 30 s); the pilot waits for it in the game 2
 // minutes.
 //
-// The agents' missions (missions, on by default): docked at a clan's station with none, it takes one from the highest
-// agent its rating opens (HELLO info.clans); then mines only the mission's ore — the agent's belt first, else any belt
-// with that ore, and only the belts that let its ship dig (the starting field lets only miners) — and flies to the clan's
-// station as soon as the hold and the station's hangar have the units asked
-// (or the hold is full), unloads, hands the mission in (missionDone: the clan pays, the rating grows) and takes the next.
-// The levels made for barges it takes in a barge only; such a mission's ore waits at a place of its own, the clan's mine:
-// it warps there by the mission's mark, and to the belts once the mine is dug out. In a barge it goes to a clan whose
-// rating opens those levels, if the one here has none for it.
+// The agents' missions (missions, on by default): docked at a station where agents sit with none, it takes one from the
+// highest agent its rating opens (HELLO info.clans; several clans' agents may sit at one station — the one whose money its
+// growth wants first); then mines only the mission's ore — the agent's belt first, else any belt with that ore, and only
+// the belts that let its ship dig (the starting field lets only miners) — and flies to the agent's station as soon as the
+// hold and the station's hangar have the units asked (or the hold is full), unloads, hands the mission in (missionDone: the
+// clan pays, the rating grows) and takes the next. A newcomer's mission has a mine of its own, nobody else may dig there:
+// it warps there by the mission's mark, and to the belts once the mine is dug out. The levels made for barges it takes in a
+// barge only; in a barge it goes where such an agent sits, if none here has work for it.
+//
+// The systems: the agents of the higher levels, their belts and the clans' shops are in other systems — it flies there
+// through the gates (travel: Ship.jump at each, the ship flies to it by itself), the fewest jumps, never into a system the
+// key may not enter. By itself it looks for work where the station's guards come (GUARDED); into a less safe system it goes
+// only for a mission taken there, or a belt asked: then it unloads at the station nearest to that belt, not at home. A raid —
+// it leaves for the nearest station of the system it is in.
 //
 // Pirates: a raid on its ship — the game's notice «Пираты варпают к вам», «Засада пиратов»… (or ships in sight hitting
 // it) — cuts whatever step the miner is at: it flies at once to the station it unloads at (the pirates leave a ship that
@@ -36,7 +42,7 @@
 //   let work = m.switch();                       // work.set(Work::Fight) — to the combat missions once it may
 //   let (code, summary) = m.run().await;
 use ray_client::protocol::err;
-use ray_client::{code, run_url, secs, val, CallError, Client, Clock, Look, Mission, Options, State, Thing};
+use ray_client::{code, run_url, secs, system_of, val, CallError, Client, Clock, Look, Mission, Options, State, Thing};
 
 pub mod crew;
 pub mod grow;
@@ -102,6 +108,9 @@ impl Default for MinerOptions {
             pace: 1.0, clock: None, work: Work::Mine, grow: true, ahead: false, tokens: true, kinds: vec!["clear".into(), "guard".into()], retreat: RETREAT }
     }
 }
+
+/// the least security at which a station's guards come to a pilot attacked: below it the bot looks for no work by itself
+pub const GUARDED: f64 = 0.5;
 
 /// The bot's work: mining (the agents' mining missions, or any ore), or fighting (their combat missions).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -216,6 +225,8 @@ pub struct Summary {
     pub kills: u32,
     pub retreats: u32,
     pub gates: u32,
+    /// the jumps from a system to another
+    pub jumps: u32,
     pub reason: String,
 }
 
@@ -277,6 +288,7 @@ pub fn raids_text(s: &Summary) -> String {
     let mut t = String::new();
     if s.raids > 0 || s.ships_lost > 0 { t += &format!("; налётов {}, ушёл {}, кораблей потеряно {}", s.raids, s.fled, s.ships_lost); }
     if s.rests > 0 { t += &format!("; ожиданий на станции, пока отрастут камни, — {}", s.rests); }
+    if s.jumps > 0 { t += &format!("; прыжков между системами {}", s.jumps); }
     t
 }
 /// the growth and the fights in a summary's words (none — nothing)
@@ -338,6 +350,28 @@ pub struct Miner {
     // the growth's refusals said once (a thing the server would not sell, fit…)
     refused: HashMap<String, f64>,
     live: Arc<Mutex<Live>>,
+}
+
+// The way out of a fight: the dock at a station of this system (the one it works for, else the nearest), or — no station
+// here — the jump to the safest neighbour. By its call and its words.
+pub(crate) struct WayOut {
+    call: &'static str,
+    id: u32,
+    pub(crate) text: String,
+}
+impl WayOut {
+    pub(crate) fn of(s: &State, want: &str) -> Result<WayOut, CallError> {
+        let st = s.celestial(want).filter(|c| c.kind == "station")
+            .or_else(|| s.celestials().into_iter().filter(|c| c.kind == "station").min_by(|a, b| s.distance_to_point(a.pos).total_cmp(&s.distance_to_point(b.pos))));
+        if let Some(st) = st { return Ok(WayOut { call: "dock", id: st.id, text: format!("на «{}»", st.name) }); }
+        let sec = |g: &str| s.content("gate").iter().find(|x| x.get("id").and_then(Val::as_str) == Some(g)).and_then(|x| x.get("to")).and_then(Val::as_str).and_then(|t| s.security_of(system_of(t))).unwrap_or(0.0);
+        let g = s.celestials().into_iter().filter(|c| c.kind == "gate").max_by(|a, b| sec(&a.key).total_cmp(&sec(&b.key)));
+        g.map(|g| WayOut { call: "jump", id: g.id, text: format!("через «{}»", g.name) }).ok_or_else(|| CallError::own(err::NO_TARGET, "", "В системе нет ни станции, ни ворот"))
+    }
+    pub(crate) async fn go(&self, c: &Client) -> Result<(), CallError> {
+        let to = if self.call == "dock" { val!({ "station": self.id }) } else { val!({ "gate": self.id }) };
+        c.call("Ship", self.call, to).await.map(|_| ())
+    }
 }
 
 // the mission's own place among the belts found empty: by its mark
@@ -509,6 +543,45 @@ impl Miner {
         Ok(fresh.remove(0))
     }
 
+    // where it unloads with no mission: home; a belt asked in another system than home — the station nearest to that belt
+    fn base(&self, s: &State, home: &str) -> String {
+        let id = |x: &Val| x.get("id").and_then(Val::as_str).unwrap_or("").to_string();
+        let belt = self.o.belt.as_ref().and_then(|b| {
+            let q = b.to_lowercase();
+            s.content("belt").iter().find(|x| id(x) == *b || x.get("name").and_then(Val::as_str).is_some_and(|n| n.to_lowercase() == q)).map(id)
+        });
+        belt.filter(|b| system_of(b) != system_of(home)).and_then(|b| s.station_near(system_of(&b))).unwrap_or_else(|| home.to_string())
+    }
+    // a belt it may fly to and dig in, whatever the system: a way there for its key
+    fn reachable(s: &State, belt: &str) -> bool { s.belt_open(belt) && (s.is_here(belt) || s.route(system_of(belt)).is_some()) }
+    // a belt of this system for it: with the goal's ore, not found empty; asked by the options — that one, whatever is in it
+    fn here_left(&self, s: &State, goal: Option<&Goal>) -> bool {
+        let mut belts = s.things().into_iter().filter(|t| t.kind == "belt");
+        if let Some(b) = &self.o.belt { let q = b.to_lowercase(); return belts.any(|x| &x.key == b || x.name.to_lowercase() == q); }
+        let with = goal.filter(|_| !s.content("belt").is_empty()).map(|g| s.belts_with(&g.ore));
+        belts.any(|b| s.belt_open(&b.key) && with.as_ref().is_none_or(|w| w.contains(&b.key)) && !self.emptied(&b.key, goal.map(|g| g.ore.as_str())))
+    }
+    /// A belt of another system to fly to, when none of this one is left for it: the one asked by the options; a mission's
+    /// own, else the fewest jumps to one with its ore — in no system less safe than the mission's; no mission — only if no
+    /// belt here lets its ship dig, and where the guards come. None — none.
+    pub fn away(&self, s: &State, goal: Option<&Goal>) -> Option<String> {
+        if self.here_left(s, goal) { return None; }
+        let text = |b: &Val, f: &str| b.get(f).and_then(Val::as_str).unwrap_or("").to_string();
+        if let Some(b) = &self.o.belt {
+            let q = b.to_lowercase();
+            return s.content("belt").iter().find(|x| text(x, "id") == *b || text(x, "name").to_lowercase() == q).map(|x| text(x, "id")).filter(|k| !s.is_here(k) && s.route(system_of(k)).is_some());
+        }
+        let ore = goal.map(|g| g.ore.as_str());
+        let has = |b: &Val| ore.is_none_or(|o| b.get("ores").and_then(|x| x.get(o)).and_then(Val::as_f64).is_some_and(|w| w > 0.0));
+        let own = goal.map(|g| g.belt.clone()).filter(|b| !b.is_empty());
+        if own.is_none() && s.content("belt").iter().any(|b| has(b) && s.is_here(&text(b, "id")) && s.belt_open(&text(b, "id"))) { return None; }
+        let sec = |k: &str| s.security_of(system_of(k)).unwrap_or(1.0);
+        let floor = own.as_deref().map(sec).unwrap_or(GUARDED);
+        s.content("belt").iter().filter(|b| has(b)).map(|b| text(b, "id"))
+            .filter(|b| !s.is_here(b) && s.belt_open(b) && !self.emptied(b, ore) && sec(b) >= floor - 1e-9)
+            .filter_map(|b| Some((own.as_ref() != Some(&b), s.route(system_of(&b))?.len(), b))).min().map(|x| x.2)
+    }
+
     /// The mission's ore still waits at its own place, as far as it knows (not found mined out there); with a belt asked —
     /// only a place by that belt.
     pub fn place_left(&self, s: &State, goal: Option<&Goal>) -> bool {
@@ -536,7 +609,7 @@ impl Miner {
     /// Every belt it may mine found with nothing for it since it last looked anew: the one asked; for a mission the ones
     /// with its ore; else all. The words why; None — a belt is left to try.
     pub fn nowhere(&self, s: &State, goal: Option<&Goal>) -> Option<String> {
-        if self.place_left(s, goal) { return None; }
+        if self.place_left(s, goal) || self.away(s, goal).is_some() { return None; }
         let belts: Vec<Thing> = s.things().into_iter().filter(|t| t.kind == "belt").collect();
         if belts.is_empty() { return None; }
         if let Some(b) = &self.o.belt {
@@ -569,12 +642,12 @@ impl Miner {
     }
 
     /// The mission the miner works for (missions on, one taken): its ore, the units still to bring — the hangar of its
-    /// station counted off when the miner was last docked there —, the clan's station (not known — home), the agent's belt.
+    /// station counted off when the miner was last docked there —, the agent's station (not known — home), its belt.
     pub fn goal(&self, s: &State, home: &str) -> Option<Goal> {
         let Some(m) = s.mission().filter(|m| self.o.missions && !m.is_combat()) else {
-            return self.o.ore.clone().map(|ore| Goal { ore, need: i64::MAX, place: false, station: home.to_string(), belt: String::new() });
+            return self.o.ore.clone().map(|ore| Goal { ore, need: i64::MAX, place: false, station: self.base(s, home), belt: String::new() });
         };
-        let station = s.clan(&m.clan).map(|k| k.station).unwrap_or_else(|| home.to_string());
+        let station = s.seat_of(&m.clan, m.level).unwrap_or_else(|| home.to_string());
         let stocked = if self.stock.0 == station { self.stock.1.get(&m.ore).copied().unwrap_or(0) } else { 0 };
         Some(Goal { need: (m.qty - stocked).max(0), place: m.has_place(), ore: m.ore, station, belt: m.belt })
     }
@@ -597,12 +670,12 @@ impl Miner {
         // (the one dug meanwhile is out too)
         if self.aside.take().is_some() || self.o.belt.is_some() || (self.o.ore.is_some() && s.mission().is_none()) { return None; }
         let clan = s.mission().map(|m| m.clan).unwrap_or_default();
-        let there = |o: &str| o != goal.ore && !self.is_out(o) && s.belts_with(o).iter().any(|b| s.belt_open(b) && !self.emptied(b, Some(o)));
+        let there = |o: &str| o != goal.ore && !self.is_out(o) && s.belts_with(o).iter().any(|b| s.is_here(b) && s.belt_open(b) && !self.emptied(b, Some(o)));
         let mut asked: Vec<(&(String, i64), &String)> = self.asks.iter().filter(|(k, (o, _))| k.0 == clan && there(o)).map(|(k, (o, _))| (k, o)).collect();
         asked.sort_by_key(|(k, _)| std::cmp::Reverse(k.1));
         let ore = asked.first().map(|x| x.1.clone()).or_else(|| {
             let mut all: Vec<(String, f64)> = Vec::new();
-            for b in s.content("belt").iter().filter(|b| b.get("id").and_then(Val::as_str).is_some_and(|k| s.belt_open(k))) {
+            for b in s.content("belt").iter().filter(|b| b.get("id").and_then(Val::as_str).is_some_and(|k| s.is_here(k) && s.belt_open(k))) {
                 let count = b.get("count").and_then(Val::as_f64).unwrap_or(1.0);
                 let Some(Val::Map(ores)) = b.get("ores") else { continue };
                 let sum: f64 = ores.iter().filter_map(|(_, w)| w.as_f64()).sum();
@@ -630,25 +703,44 @@ impl Miner {
         let (r, fleet) = (s.rating(&clan.id), s.fleet());
         clan.agents.iter().filter(|a| a.open && r >= a.need - 1e-9 && (a.fleet.is_empty() || a.fleet == "miner" || a.fleet == fleet)).cloned().collect()
     }
-    /// In a barge at a clan with no missions for barges for it: the station of the clan whose rating opens them (the highest
-    /// level, then the best rating) and why. None — here is as good as anywhere.
+    // of the agents that would give it work, the one to fly to: a way there, where the guards come rather than not, the highest level
+    fn best<'a>(s: &State, agents: impl Iterator<Item = (&'a ray_client::Clan, ray_client::Agent)>) -> Option<(&'a ray_client::Clan, ray_client::Agent)> {
+        let safe = |a: &ray_client::Agent| s.security_of(system_of(&a.station)).is_none_or(|x| x >= GUARDED - 1e-9);
+        agents.filter(|(_, a)| s.route(system_of(&a.station)).is_some())
+            .max_by(|(k, a), (l, b)| (safe(a), a.level).cmp(&(safe(b), b.level)).then(s.rating(&k.id).total_cmp(&s.rating(&l.id))).then(l.id.cmp(&k.id)))
+    }
+    /// In a barge at a station with no missions for barges for it: the station of the agent that has them (best) and why.
+    /// None — here is as good as anywhere.
     pub fn work_at(&self, s: &State) -> Option<(String, String)> {
         let fleet = s.fleet();
         if self.work() != Work::Mine || fleet == "miner" { return None; }
-        let level = |k: &ray_client::Clan| Miner::for_ship(s, k).iter().filter(|a| a.fleet == fleet).map(|a| a.level).max();
-        let here = s.station_key().and_then(|st| s.clan_at(st)).and_then(|k| level(&k));
-        if here.is_some() { return None; }
-        let k = s.clans().into_iter().filter(|k| level(k).is_some()).max_by(|a, b| level(a).cmp(&level(b)).then(s.rating(&a.id).total_cmp(&s.rating(&b.id))).then(b.id.cmp(&a.id)))?;
-        Some((k.station.clone(), format!("Задания для баржи даёт клан «{}»", k.name)))
+        let work = |k: &ray_client::Clan| Miner::for_ship(s, k).into_iter().filter(|a| a.fleet == fleet).collect::<Vec<_>>();
+        if s.station_key().is_some_and(|st| s.agents_at(st).iter().any(|k| !work(k).is_empty())) { return None; }
+        let clans = s.clans();
+        let (k, a) = Miner::best(s, clans.iter().flat_map(|k| work(k).into_iter().map(move |a| (k, a))))?;
+        Some((a.station, format!("Задания для баржи даёт клан «{}»", k.name)))
     }
-    /// The order the agents are asked in: one whose ore lies here already for its whole mission, then the ones whose ore is
-    /// not out and may be dug by its ship, the highest level first (what an agent asks is known from its last mission).
-    pub fn ask_order(&self, s: &State, clan: &str, agents: &mut [ray_client::Agent]) {
-        agents.sort_by_key(|a| {
-            let ask = self.asks.get(&(clan.to_string(), a.level));
+    /// the agents of a clan (of those given) that have work for it now: a miner's — for its ship; a fighter's — of the levels
+    /// whose pilot it is
+    pub(crate) fn work_of(&self, s: &State, k: &ray_client::Clan) -> Vec<ray_client::Agent> {
+        if !self.fighting(s) { return Miner::for_ship(s, k); }
+        let (r, top) = (s.rating(&k.id), grow::ready(s));
+        k.agents.iter().filter(|a| a.open && r >= a.need - 1e-9 && a.level <= top).cloned().collect()
+    }
+    /// where it earns a clan's money: the station of the clan's agent that has the best work for it, else the clan's own
+    pub(crate) fn earns_at(&self, s: &State, k: &ray_client::Clan) -> String {
+        Miner::best(s, self.work_of(s, k).into_iter().map(|a| (k, a))).map(|(_, a)| a.station).unwrap_or_else(|| k.station.clone())
+    }
+    /// The order the agents here are asked in: of the clan whose money its growth wants (want) first; one whose ore lies here
+    /// already for its whole mission, then the ones whose ore is not out and may be dug by its ship, the highest level first
+    /// (what an agent asks is known from its last mission), the best rating.
+    pub fn ask_order(&self, s: &State, want: Option<&str>, agents: &mut [(ray_client::Clan, ray_client::Agent)]) {
+        agents.sort_by_cached_key(|(k, a)| {
+            let ask = self.asks.get(&(k.id.clone(), a.level));
             let here = ask.is_some_and(|(o, q)| State::units(s.hangar(), o) >= *q);
-            let dug = |o: &str| a.place || s.content("belt").is_empty() || s.belts_with(o).iter().any(|b| s.belt_open(b));
-            (!here, !here && ask.is_some_and(|(o, _)| self.is_out(o) || !dug(o)), std::cmp::Reverse(a.level))
+            let rating = s.rating(&k.id);
+            let dug = |o: &str| a.places(rating) || s.content("belt").is_empty() || s.belts_with(o).iter().any(|b| Miner::reachable(s, b));
+            (want.is_some_and(|w| w != k.id), !here, !here && ask.is_some_and(|(o, _)| self.is_out(o) || !dug(o)), std::cmp::Reverse(a.level), std::cmp::Reverse((rating * 1000.0) as i64))
         });
     }
     /// what an agent asked (a mission taken): the ore and the units
@@ -666,28 +758,26 @@ impl Miner {
         format!("«{}» × {} ед. ({:.0} м³)", s.type_name(&m.ore), m.qty, vol)
     }
 
-    // docked at a clan's station with no mission: one from the highest agent the rating opens (refused — the next down)
+    // docked where agents sit with no mission: one from the highest agent the rating opens (refused — the next down)
     async fn take_mission(&mut self, c: &Client) -> Result<(), Stop> {
-        let (clan, agents) = {
+        let agents = {
             let s = c.state();
             if s.mission().is_some() { return Ok(()); }
             let here = s.station_key().unwrap_or("").to_string();
-            let Some(k) = s.clan_at(&here) else {
+            let clans = s.agents_at(&here);
+            if clans.is_empty() {
                 let name = s.station().map(|x| x.str("name").to_string()).unwrap_or_default();
                 drop(s);
                 if self.no_agents.insert(here) { self.say(format!("На «{name}» нет агентов кланов — копаю без заданий")); }
                 return Ok(());
-            };
-            let mut a = if self.fighting(&s) {
-                // (a fighter: the levels whose pilot it is)
-                let (r, top) = (s.rating(&k.id), grow::ready(&s));
-                k.agents.iter().filter(|a| a.open && r >= a.need - 1e-9 && a.level <= top).cloned().collect()
-            } else { Miner::for_ship(&s, &k) };
-            if self.fighting(&s) { a.sort_by_key(|a| std::cmp::Reverse(a.level)); } else { self.ask_order(&s, &k.id, &mut a); }
-            (k, a)
+            }
+            let want = self.earns_for(&s);
+            let mut a: Vec<_> = clans.iter().flat_map(|k| self.work_of(&s, k).into_iter().map(|a| (k.clone(), a))).collect();
+            if self.fighting(&s) { a.sort_by_key(|(k, a)| (want.as_ref().is_some_and(|w| *w != k.id), std::cmp::Reverse(a.level))); } else { self.ask_order(&s, want.as_deref(), &mut a); }
+            a
         };
         let kind = if self.fighting(&c.state()) && !self.o.kinds.is_empty() { self.o.kinds[self.turn % self.o.kinds.len()].clone() } else { "mine".to_string() };
-        for a in agents {
+        for (clan, a) in agents {
             match c.call("Pilot", "missionTake", val!({ "clan": clan.id.as_str(), "level": a.level, "kind": kind.as_str() })).await {
                 Ok(r) => {
                     let Some(m) = r.get("mission").and_then(Mission::of) else { continue };
@@ -717,7 +807,7 @@ impl Miner {
             let s = c.state();
             let Some(m) = s.mission() else { return Ok(()) };
             let Some(k) = s.clan(&m.clan) else { return Ok(()) };
-            if s.station_key() != Some(k.station.as_str()) { return Ok(()); }
+            if s.station_key().map(str::to_string) != s.seat_of(&m.clan, m.level) { return Ok(()); }
             let have = if m.is_combat() { i64::from(m.done()) } else { State::units(s.hangar(), &m.ore) + State::units(s.cargo(), &m.ore) };
             let what = Miner::mission_text(&s, &m);
             (m, have, k, what)
@@ -755,8 +845,33 @@ impl Miner {
     // the belt the ship is at: the nearest
     fn belt_here(s: &State) -> Option<Thing> { s.things().into_iter().filter(|t| t.kind == "belt").min_by(|a, b| s.distance_to(a).total_cmp(&s.distance_to(b))) }
 
+    // Through the gates to another system, a jump after a jump (the ship flies to each gate by itself); in space.
+    pub(crate) async fn travel(&mut self, c: &Client, to: &str) -> Result<(), Stop> {
+        loop {
+            let (gate, name, next, left) = {
+                let s = c.state();
+                if s.is_here(to) { return Ok(()); }
+                let no_way = || CallError::own(err::NO_TARGET, "", format!("Нет дороги через ворота в систему «{}»: её нет или ключу туда нельзя", s.place_name(to)));
+                let way = s.route(to).ok_or_else(no_way)?;
+                let g = way.first().and_then(|g| s.celestial(g)).ok_or_else(no_way)?;
+                let next = s.content("gate").iter().find(|x| x.get("id").and_then(Val::as_str) == Some(g.key.as_str())).and_then(|x| x.get("to")).and_then(Val::as_str).map(|t| system_of(t).to_string()).unwrap_or_default();
+                (g.id, g.name, next, way.len())
+            };
+            self.say(format!("Лечу к воротам «{name}»; прыжков до системы «{}»: {left}", c.state().place_name(to)));
+            c.call("Ship", "jump", val!({ "gate": gate })).await?;
+            let there = next.clone();
+            self.wait(c, move |s| s.system_id() == there && s.in_space(), self.game(600.0)).await?;
+            self.summary.jumps += 1;
+            let words = { let s = c.state(); format!("Прыгнул: система «{}», безопасность {}", s.place_name(&next), s.security_of(&next).map(|x| format!("{x:.1}").replace('.', ",")).unwrap_or_else(|| "неизвестна".into())) };
+            self.say(words);
+        }
+    }
+
     async fn warp_to_belt(&mut self, c: &Client, goal: Option<&Goal>) -> Result<(), Stop> {
         let own = { let s = c.state(); self.place_left(&s, goal) };
+        // (the mine, or the only belts left for it — in another system: there first)
+        let far = { let s = c.state(); if own { goal.map(|g| g.belt.clone()).filter(|b| !b.is_empty() && !s.is_here(b)) } else { self.away(&s, goal) } };
+        if let Some(b) = far { return self.travel(c, system_of(&b)).await; }
         if own && c.state().my_place().is_none() {
             self.say("Метки шахты ещё нет — жду");
             self.wait_up_to(c, |s| s.my_place().is_some(), self.game(10.0)).await?;
@@ -861,9 +976,14 @@ impl Miner {
     }
     // to a station (home, or the mission's clan's), docked; a trip made when it brings ore
     async fn go_home(&mut self, c: &Client, to: &str, why: String) -> Result<(), Stop> {
-        let (st, ore) = { let s = c.state(); (s.celestial(to), Miner::ore_units(&s)) };
-        let Some(st) = st else { return Err(CallError::own(err::NO_TARGET, "", format!("Не нашёл станцию {to}")).into()) };
-        self.say(format!("{why} — лечу на «{}»", st.name));
+        let (name, jumps, ore) = {
+            let s = c.state();
+            let here = s.is_here(to);
+            let name = if here { s.celestial(to).map(|x| x.name) } else { Some(s.place_name(to)).filter(|n| n != to) };
+            (name, if here { 0 } else { s.route(system_of(to)).map(|w| w.len()).unwrap_or(0) }, Miner::ore_units(&s))
+        };
+        let Some(name) = name else { return Err(CallError::own(err::NO_TARGET, "", format!("Не нашёл станцию {to}")).into()) };
+        self.say(format!("{why} — лечу на «{name}»{}", if jumps > 0 { format!(", прыжков: {jumps}") } else { String::new() }));
         // (docked at another: out first)
         let here = c.state().station().map(|s| s.id);
         if let Some(id) = here {
@@ -873,7 +993,10 @@ impl Miner {
         }
         let on: Vec<u32> = c.state().modules().iter().filter(|m| m.flag("active") && !m.flag("stopping")).map(|m| m.id).collect();
         for m in on { c.call(m, "deactivate", Val::map()).await?; }
-        c.call("Ship", "dock", val!({ "station": st.id })).await?;
+        self.travel(c, system_of(to)).await?;
+        let st = c.state().celestial(to).map(|x| x.id);
+        let Some(st) = st else { return Err(CallError::own(err::NO_TARGET, "", format!("Не нашёл станцию {to}")).into()) };
+        c.call("Ship", "dock", val!({ "station": st })).await?;
         self.wait(c, State::docked, self.game(600.0)).await?;
         self.summary.docked += 1;
         if ore > 0 { self.summary.trips += 1; }
@@ -881,8 +1004,8 @@ impl Miner {
         Ok(())
     }
 
-    // A raid: to the station it unloads at (the mission's clan's, else home) at once — the pirates leave a ship that
-    // warped off. Held by a scrambler: no warp — it waits till the scrambler is off (its pirate gone or killed), then asks
+    // A raid: to the station it unloads at (the mission's, else home), or the nearest one of the system it is in, at once —
+    // the pirates leave a ship that warped off. Held by a scrambler: no warp — it waits till the scrambler is off (its pirate gone or killed), then asks
     // again; the ship lost, its pilot wakes docked at home. Docked: a wait of hide, then the work goes on.
     async fn flee(&mut self, c: &Client, home: &str, why: &str) -> Result<(), Stop> {
         self.summary.raids += 1;
@@ -892,9 +1015,9 @@ impl Miner {
             s.notices.iter().rev().find(|n| n.seq > self.raid_seen && RAIDS.contains(&n.key.as_str())).map(|n| n.seq - 1).unwrap_or(s.notice_seq)
         };
         self.raid_seen = c.state().notice_seq;
-        let to = self.goal(&c.state(), home).map(|g| g.station).unwrap_or_else(|| home.to_string());
-        let Some(st) = c.state().celestial(&to) else { return Err(CallError::own(err::NO_TARGET, "", format!("Не нашёл станцию {to}")).into()) };
-        self.say(format!("Налёт: {why} — ухожу на «{}»", st.name));
+        let to = { let s = c.state(); self.goal(&s, home).map(|g| g.station).unwrap_or_else(|| self.base(&s, home)) };
+        let out = WayOut::of(&c.state(), &to)?;
+        self.say(format!("Налёт: {why} — ухожу {}", out.text));
         // (the drills off: nothing to wait for at the station)
         let on: Vec<u32> = c.state().modules().iter().filter(|m| m.flag("active") && !m.flag("stopping")).map(|m| m.id).collect();
         for m in on { c.call(m, "deactivate", Val::map()).await?; }
@@ -913,15 +1036,18 @@ impl Miner {
                 self.wait_up_to(c, |s| s.docked() || s.in_space(), self.game(10.0)).await?;
                 continue;
             }
+            // (through a gate — another system: looked anew)
+            let sys = c.state().system_id().to_string();
             if !c.state().warping() {
-                if let Err(e) = c.call("Ship", "dock", val!({ "station": st.id })).await {
+                let out = WayOut::of(&c.state(), &to)?;
+                if let Err(e) = out.go(c).await {
                     if e.is(code::DISCONNECTED) { return Err(e.into()); }
                     self.say(format!("Не ухожу: {}", e.message));
                 }
             }
             // the warp begun (then docked), docked, or held — else the dock asked again
-            if !self.wait_up_to(c, |s| s.docked() || s.warping() || s.held_by().is_some(), self.game(60.0)).await? { continue; }
-            if c.state().warping() { self.wait_as(c, State::docked, self.game(600.0)).await?; }
+            if !self.wait_up_to(c, |s| s.docked() || s.warping() || s.held_by().is_some() || s.system_id() != sys, self.game(60.0)).await? { continue; }
+            if c.state().warping() { self.wait_as(c, |s| s.docked() || s.system_id() != sys || (s.in_space() && !s.warping()), self.game(600.0)).await?; }
         }
         let lost = c.state().notices.iter().any(|n| n.seq > from && n.key.starts_with(LOST));
         self.raid_seen = c.state().notice_seq;
@@ -1035,7 +1161,7 @@ impl Miner {
             }
             let goal = self.goal(&c.state(), home);
             if let Some(g) = &goal {
-                let none = { let s = c.state(); self.o.belt.is_none() && !self.place_left(&s, Some(g)) && !s.content("belt").is_empty() && !s.belts_with(&g.ore).iter().any(|b| s.belt_open(b)) };
+                let none = { let s = c.state(); self.o.belt.is_none() && !self.place_left(&s, Some(g)) && !s.content("belt").is_empty() && !s.belts_with(&g.ore).iter().any(|b| Miner::reachable(&s, b)) };
                 if none {
                     let name = c.state().type_name(&g.ore);
                     self.drop_mission(c, &format!("Руды «{name}» нет ни в одном поясе, где кораблю можно копать")).await?;
@@ -1046,7 +1172,7 @@ impl Miner {
             let enough = goal.as_ref().is_some_and(|g| State::units(c.state().cargo(), &g.ore) >= g.need);
             // (what it digs for the mission now: its ore, or another one while that is out)
             let aim = { let s = c.state(); self.aim(&s, goal.as_ref()) };
-            let to = goal.as_ref().map(|g| g.station.clone()).unwrap_or_else(|| home.to_string());
+            let to = goal.as_ref().map(|g| g.station.clone()).unwrap_or_else(|| self.base(&c.state(), home));
             if c.state().cargo_fill() >= self.o.full || enough {
                 let why = Miner::home_why(&c.state(), goal.as_ref().filter(|_| enough));
                 self.go_home(c, &to, why).await?;
@@ -1088,7 +1214,7 @@ impl Miner {
         (self.seen, self.raid_seen) = (0, 0);
         let p = c.enter(self.o.pilot.as_deref()).await?;
         self.summary.pilot = p.get("name").and_then(Val::as_str).unwrap_or("").to_string();
-        if self.home.is_none() { self.home = c.state().home_station().map(|h| h.key); }
+        if self.home.is_none() { let s = c.state(); self.home = s.home_key().filter(|k| s.celestial(k).is_some() || s.place_name(k) != *k).or_else(|| s.home_station().map(|h| h.key)); }
         let Some(home) = self.home.clone() else { return Err(CallError::own(err::NO_TARGET, "", "Не нашёл домашнюю станцию").into()) };
         self.say(format!("Пилот «{}», {}; дом — {home}", self.summary.pilot, if c.state().docked() { "на станции" } else { "в космосе" }));
         let held = { let s = c.state(); s.mission().filter(|_| self.o.missions).map(|m| (Miner::mission_text(&s, &m), s.clan(&m.clan).map(|k| k.name).unwrap_or(m.clan))) };

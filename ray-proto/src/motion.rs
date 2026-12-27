@@ -594,6 +594,8 @@ pub enum Kind {
     Belt,
     Ship,
     Asteroid,
+    /// a gate to another system
+    Gate,
 }
 
 impl Kind {
@@ -605,6 +607,7 @@ impl Kind {
             Kind::Belt => "belt",
             Kind::Ship => "ship",
             Kind::Asteroid => "asteroid",
+            Kind::Gate => "gate",
         }
     }
 }

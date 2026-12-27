@@ -63,7 +63,7 @@ async fn initialize_the_tools_status_look_around_an_order_and_refusals_by_the_ru
 
     let list = mcp.request("tools/list", json!({})).await;
     let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    for n in ["status", "look_around", "undock", "dock", "warp_to", "approach", "orbit", "stop", "lock", "activate_drills", "deactivate_modules", "cargo", "unload", "wait"] {
+    for n in ["status", "look_around", "undock", "dock", "jump", "warp_to", "approach", "orbit", "stop", "lock", "activate_drills", "deactivate_modules", "cargo", "unload", "wait"] {
         assert!(names.contains(&n), "{n} in {names:?}");
     }
     let warp = list["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "warp_to").unwrap();

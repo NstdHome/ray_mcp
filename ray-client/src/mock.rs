@@ -31,8 +31,8 @@ pub const BELT: u32 = 2;
 const CLASSES: [(&str, &[&str], &[&str]); 7] = [
     ("Lobby", &["loginGoogle", "loginKey", "loginToken", "register", "setLang"], &["kicked"]),
     ("Account", &["createKey", "createPilot", "deletePilot", "dropKey", "enter", "leave", "linkGoogle", "setKey", "train", "unlinkGoogle"], &["changed"]),
-    ("Pilot", &["cheat", "chooseRace", "missionDecline", "missionDone", "missionDrop", "missionTake", "rename", "trainPay"], &["acted", "changed", "notice"]),
-    ("Ship", &["alignTo", "approach", "dock", "keepAtRange", "lock", "moveTo", "orbit", "resync", "setSpeed", "stop", "unlock", "warpTo"], &["changed"]),
+    ("Pilot", &["cheat", "chooseRace", "missionDecline", "missionDone", "missionDrop", "missionTake", "rename", "sellOre", "trainPay"], &["acted", "changed", "notice"]),
+    ("Ship", &["alignTo", "approach", "dock", "jump", "keepAtRange", "lock", "moveTo", "orbit", "resync", "setSpeed", "stop", "unlock", "warpTo"], &["changed"]),
     ("Module", &["activate", "deactivate"], &["changed"]),
     ("Inventory", &["move"], &["changed"]),
     ("Station", &["board", "undock"], &["changed"]),

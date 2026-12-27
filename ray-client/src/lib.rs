@@ -254,11 +254,20 @@ pub struct Agent {
     pub volume: f64,
     pub reward: i64,
     pub fleet: String,
+    /// its mining missions open a place of their own by the belt — to a pilot whose rating is below place_to (a newcomer's;
+    /// None — to any): places()
     pub place: bool,
+    pub place_to: Option<f64>,
+    /// where it sits, its missions taken and handed in there (a station's key: the clan's own, or one all clans share)
+    pub station: String,
 }
-/// The pilot's mission (Pilot.mission), handed in at the clan's station by `until` (ms since 1970). Its kind: «mine» —
-/// so many units of an ore, from the belt named or any (from level 3 — made for barges — its ore waits at a place of the
-/// mission's own by that belt, «шахта», its mark among the pilot's places); a combat one (the setting «combat») — «den», «outpost», «depot»
+impl Agent {
+    /// a mining mission taken from it now has a place of its own
+    pub fn places(&self, rating: f64) -> bool { self.place && self.place_to.is_none_or(|t| rating < t - 1e-9) }
+}
+/// The pilot's mission (Pilot.mission), handed in where its agent sits (State::seat_of) by `until` (ms since 1970). Its
+/// kind: «mine» — so many units of an ore, from the belt named or any (a newcomer's ore waits at a place of the mission's
+/// own by that belt, «шахта», its mark among the pilot's places: nobody else may mine there); a combat one (the setting «combat») — «den», «outpost», «depot»
 /// («Зачистка»: pirates at a place of the mission's own by the belt, its mark among the pilot's places) or «guard»
 /// («Охрана»: the clan's miners in the belt, kept from the raids for so many minutes); done when the server says so
 /// (site.done).
@@ -346,6 +355,9 @@ pub struct Parked {
     pub name: String,
     pub fit: Vec<String>,
 }
+
+/// the system a place is in, by its key («lada.b1» → «lada»)
+pub fn system_of(key: &str) -> &str { key.split('.').next().unwrap_or("") }
 
 /// the distance between surfaces (what the game's ranges are measured by)
 pub fn surface(a: V3, ar: f64, b: V3, br: f64) -> f64 { (dist(a, b) - ar - br).max(0.0) }
@@ -459,12 +471,15 @@ impl State {
         let n: Option<Id> = which.parse().ok();
         self.celestials().into_iter().find(|c| c.key == which || Some(c.id) == n)
     }
-    /// the pilot's home: the station of its race, else the starting one, else the first station
-    pub fn home_station(&self) -> Option<Celestial> {
+    /// the pilot's home: the key of its race's station, else of the starting one — wherever the pilot is
+    pub fn home_key(&self) -> Option<String> {
         let race = self.pilot().map(|p| p.str("race").to_string()).unwrap_or_default();
         let home = self.content("race").iter().find(|r| r.get("id").and_then(Val::as_str) == Some(race.as_str())).and_then(|r| r.get("home")).and_then(Val::as_str);
-        let home = home.or_else(|| self.setting("start").and_then(|s| s.get("station")).and_then(Val::as_str)).map(str::to_string);
-        home.and_then(|h| self.celestial(&h)).or_else(|| self.celestials().into_iter().find(|c| c.kind == "station"))
+        home.or_else(|| self.setting("start").and_then(|s| s.get("station")).and_then(Val::as_str)).map(str::to_string)
+    }
+    /// the home station in this system, else the first station of the system (another system's home — home_key)
+    pub fn home_station(&self) -> Option<Celestial> {
+        self.home_key().and_then(|h| self.celestial(&h)).or_else(|| self.celestials().into_iter().find(|c| c.kind == "station"))
     }
 
     /// what the pilot knows near it: ships, asteroids and wrecks within the grid (not the far ones), and the celestials
@@ -651,6 +666,64 @@ impl State {
         let on = |k: &str| r.get(k).is_some_and(Val::truthy);
         Some(Rights { buy: on("buy"), token: on("token"), day: r.get("day").and_then(Val::as_int), safe: r.get("safe").and_then(Val::as_f64), spent: r.get("spent").and_then(Val::as_int).unwrap_or(0) })
     }
+    // ---------------- the systems and the gates between them ----------------
+    /// the system the pilot is in («yarilo»; not in a game yet — empty)
+    pub fn system_id(&self) -> &str { self.pilot().and_then(|p| p.get("system")).and_then(|s| s.get("id")).and_then(Val::as_str).unwrap_or("") }
+    /// a place of the system the pilot is in, by its key
+    pub fn is_here(&self, key: &str) -> bool { self.system_id().is_empty() || system_of(key) == self.system_id() }
+    /// a place's name by its key in any system: a station's, a belt's, a gate's (not known — the key)
+    pub fn place_name(&self, key: &str) -> String {
+        let row = |t: &str| self.content(t).iter().find(|x| x.get("id").and_then(Val::as_str) == Some(key)).and_then(|x| x.get("name")).and_then(Val::as_str).map(str::to_string);
+        ["station", "belt", "gate", "system"].iter().find_map(|t| row(t)).unwrap_or_else(|| key.to_string())
+    }
+    /// a system's security (not known — None)
+    pub fn security_of(&self, system: &str) -> Option<f64> {
+        self.content("system").iter().find(|s| s.get("id").and_then(Val::as_str) == Some(system)).and_then(|s| s.get("security")).and_then(Val::as_f64)
+    }
+    /// a system the key may jump into: no less safe than its limit
+    pub fn system_allowed(&self, system: &str) -> bool {
+        let Some(safe) = self.rights().and_then(|r| r.safe) else { return true };
+        self.security_of(system).is_none_or(|x| x >= safe - 1e-9)
+    }
+    /// The way to a system by the gates, the fewest jumps, through none the key may not enter: the gates' keys in turn
+    /// (Ship.jump each: the ship flies to it by itself). Empty — it is here; None — no way.
+    pub fn route(&self, to: &str) -> Option<Vec<String>> { self.route_from(self.system_id(), to) }
+    /// the same from any system
+    pub fn route_from(&self, from: &str, to: &str) -> Option<Vec<String>> {
+        if from.is_empty() || from == to { return Some(Vec::new()); }
+        let s = |g: &Val, f: &str| g.get(f).and_then(Val::as_str).unwrap_or("").to_string();
+        let sec = |k: &str| self.security_of(system_of(k)).unwrap_or(1.0);
+        // (a key's limit keeps out of a system less safe than the one before it — never in one)
+        let open = |g: &str, t: &str| self.system_allowed(system_of(t)) || sec(t) >= sec(g);
+        let gates: Vec<(String, String)> = self.content("gate").iter().map(|g| (s(g, "id"), s(g, "to"))).filter(|(g, t)| open(g, t)).collect();
+        // (a system reached → the gate it was entered by)
+        let mut came: Vec<(String, Option<String>)> = vec![(from.to_string(), None)];
+        let mut i = 0;
+        while i < came.len() {
+            let at = came[i].0.clone();
+            for (g, t) in gates.iter().filter(|(g, _)| system_of(g) == at) {
+                if came.iter().any(|(k, _)| k == system_of(t)) { continue; }
+                came.push((system_of(t).to_string(), Some(g.clone())));
+                if system_of(t) != to { continue; }
+                let mut way = Vec::new();
+                let mut by = Some(g.clone());
+                while let Some(g) = by {
+                    by = came.iter().find(|(k, _)| k == system_of(&g)).and_then(|x| x.1.clone());
+                    way.insert(0, g);
+                }
+                return Some(way);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// the station nearest to a system by its key: one of that system, else the one the fewest jumps from it
+    pub fn station_near(&self, system: &str) -> Option<String> {
+        self.content("station").iter().filter_map(|x| x.get("id").and_then(Val::as_str))
+            .filter_map(|k| Some((self.route_from(system, system_of(k))?.len(), k))).min_by_key(|x| x.0).map(|x| x.1.to_string())
+    }
+
     /// a belt the key may fly to: its security no lower than the key's limit (the belt's own, else its system's; not
     /// known — allowed: the server says)
     pub fn belt_allowed(&self, key: &str) -> bool {
@@ -688,6 +761,8 @@ impl State {
                 reward: a.get("reward").and_then(Val::as_int).unwrap_or(0),
                 fleet: s(a, "fleet"),
                 place: a.get("place").is_some_and(Val::truthy),
+                place_to: a.get("placeTo").and_then(Val::as_f64),
+                station: Some(s(a, "station")).filter(|x| !x.is_empty()).unwrap_or_else(|| s(k, "station")),
             }).collect();
             let money = k.get("money").and_then(Val::as_list).unwrap_or(&[]).iter().filter_map(|w| w.as_str().map(str::to_string)).collect();
             let shop = k.get("shop").and_then(Val::as_list).unwrap_or(&[]).iter().map(|w| Ware {
@@ -703,7 +778,16 @@ impl State {
         }).collect()
     }
     pub fn clan(&self, id: &str) -> Option<Clan> { self.clans().into_iter().find(|k| k.id == id) }
-    /// the clan whose agents sit at a station (its key)
+    /// the station the agent of a clan's level sits at: its missions are taken and handed in there
+    pub fn seat_of(&self, clan: &str, level: i64) -> Option<String> {
+        let k = self.clan(clan)?;
+        Some(k.agents.iter().find(|a| a.level == level).map(|a| a.station.clone()).unwrap_or(k.station))
+    }
+    /// the clans with agents at a station (its key), each with those that sit there
+    pub fn agents_at(&self, station: &str) -> Vec<Clan> {
+        self.clans().into_iter().map(|mut k| { k.agents.retain(|a| a.station == station); k }).filter(|k| !k.agents.is_empty()).collect()
+    }
+    /// the clan whose home a station is (its key): its shop is there
     pub fn clan_at(&self, station: &str) -> Option<Clan> { self.clans().into_iter().find(|k| k.station == station) }
     /// the pilot's rating with a clan, 0…10 (none yet — 0): it opens the agents of the higher levels
     pub fn rating(&self, clan: &str) -> f64 { self.standing(clan, "rating").and_then(Val::as_f64).unwrap_or(0.0) }
